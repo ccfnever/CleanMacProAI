@@ -8,3 +8,5 @@ mod trash_support;
 pub mod uninstaller;
 
 pub mod startup;
+
+pub mod developer;

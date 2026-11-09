@@ -10,9 +10,10 @@ import SettingsView from "./views/SettingsView.vue";
 import { useDiskStore } from "./stores/disk";
 import { useThemeStore, type ThemeName } from "./stores/theme";
 
+const DeveloperView = defineAsyncComponent(() => import("./views/DeveloperView.vue"));
 const StartupView = defineAsyncComponent(() => import("./views/StartupView.vue"));
 
-type ViewName = "dashboard" | "scanner" | "space-map" | "uninstaller" | "startup" | "settings";
+type ViewName = "dashboard" | "scanner" | "space-map" | "developer" | "uninstaller" | "startup" | "settings";
 
 const currentView = ref<ViewName>("dashboard");
 const scanningViews = ref<Record<string, boolean>>({});
@@ -26,13 +27,14 @@ const currentTitle = computed(() => ({
   dashboard: "概览",
   scanner: "安心清理",
   "space-map": "空间地图",
+  developer: "开发项目",
   uninstaller: "应用管理",
   startup: "启动项管理",
   settings: "外观与设置",
 })[currentView.value]);
 
 function navigate(view: string) {
-  if (["dashboard", "scanner", "space-map", "uninstaller", "startup", "settings"].includes(view)) {
+  if (["dashboard", "scanner", "space-map", "developer", "uninstaller", "startup", "settings"].includes(view)) {
     currentView.value = view as ViewName;
   }
 }
@@ -48,14 +50,14 @@ onMounted(async () => {
 </script>
 
 <template>
-  <div class="app-shell">
+  <div class="app-shell" :class="{ 'developer-shell': currentView === 'developer' }">
     <Sidebar v-model:current-view="currentView" :disk-info="diskInfo" :data-source="dataSource" :scanning-views="scanningViews" />
 
     <main :class="['content-stage', `view-${currentView}`]">
       <header class="topbar" data-tauri-drag-region>
         <div class="page-heading">
           <span class="page-symbol">
-            <AppIcon :name="currentView === 'scanner' ? 'shield' : currentView === 'space-map' ? 'map' : currentView === 'uninstaller' ? 'apps' : currentView === 'startup' ? 'power' : currentView === 'settings' ? 'settings' : 'home'" :size="18" />
+            <AppIcon :name="currentView === 'scanner' ? 'shield' : currentView === 'space-map' ? 'map' : currentView === 'developer' ? 'code' : currentView === 'uninstaller' ? 'apps' : currentView === 'startup' ? 'power' : currentView === 'settings' ? 'settings' : 'home'" :size="18" />
           </span>
           <div>
             <h2>{{ currentTitle }}</h2>
@@ -82,6 +84,7 @@ onMounted(async () => {
           <DashboardView v-if="currentView === 'dashboard'" key="dashboard" :disk-info="diskInfo" :data-source="dataSource" @navigate="navigate" />
           <ScannerView v-else-if="currentView === 'scanner'" key="scanner" @scanning="scanningViews.scanner = $event" />
           <SpaceMapView v-else-if="currentView === 'space-map'" key="space-map" @scanning="scanningViews['space-map'] = $event" />
+          <DeveloperView v-else-if="currentView === 'developer'" key="developer" @scanning="scanningViews.developer = $event" />
           <UninstallerView v-else-if="currentView === 'uninstaller'" key="uninstaller" @scanning="scanningViews.uninstaller = $event" />
           <StartupView v-else-if="currentView === 'startup'" key="startup" @scanning="scanningViews.startup = $event" />
           <SettingsView v-else key="settings" />
@@ -180,6 +183,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 }
 
 .app-shell { display: flex; width: 100%; height: 100vh; min-width: 900px; overflow: hidden; background: var(--app-bg); }
+.app-shell.developer-shell { min-width: 0; }
 .content-stage { flex: 1; min-width: 0; overflow-y: auto; padding: 0 32px 44px; background: var(--app-bg); transition: background 240ms ease; }
 .topbar {
   position: sticky;

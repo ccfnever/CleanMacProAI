@@ -1,0 +1,198 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { createPinia, setActivePinia } from 'pinia';
+import ts from 'typescript';
+
+const temp = await mkdtemp(
+  fileURLToPath(new URL('.developer-test-', import.meta.url)),
+);
+const memory = new Map();
+globalThis.localStorage = {
+  getItem: (key) => memory.get(key) ?? null,
+  setItem: (key, value) => memory.set(key, value),
+};
+try {
+  for (const [source, name] of [
+    ['src/lib/developerProjects.ts', 'models'],
+    ['src/stores/developer.ts', 'store'],
+  ]) {
+    const input = await readFile(
+      new URL(`../${source}`, import.meta.url),
+      'utf8',
+    );
+    const { outputText } = ts.transpileModule(input, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ES2022,
+      },
+    });
+    await writeFile(
+      join(temp, `${name}.mjs`),
+      outputText
+        .replaceAll("'@tauri-apps/api/core'", "'./boundary.mjs'")
+        .replaceAll("'../lib/developerProjects'", "'./models.mjs'")
+        .replaceAll("'./disk'", "'./boundary.mjs'"),
+    );
+  }
+  await writeFile(
+    join(temp, 'boundary.mjs'),
+    `
+    export function isTauri() { return globalThis.nativeDev; }
+    export async function invoke(command, args) { globalThis.devCalls.push({ command, args }); return globalThis.devResponder(command, args); }
+    export function useDiskStore() { return { async refreshDiskInfo() { globalThis.diskRefreshes++; } }; }
+  `,
+  );
+  const {
+    filterProjects,
+    selectableIds,
+    developerPreview,
+    cleanableBytes,
+    ageDays,
+  } = await import(pathToFileURL(join(temp, 'models.mjs')));
+  const { useDeveloperStore } = await import(
+    pathToFileURL(join(temp, 'store.mjs'))
+  );
+  const demo = developerPreview();
+  const base = {
+    query: '',
+    ecosystem: 'all',
+    age: 'all',
+    sort: 'size',
+    ignored: false,
+  };
+  assert.equal(filterProjects(demo.projects, base, []).length, 7);
+  assert.equal(
+    filterProjects(demo.projects, { ...base, query: 'SHOP' }, [])[0].name,
+    'shop-admin',
+  );
+  assert.equal(
+    filterProjects(demo.projects, { ...base, ecosystem: 'Node.js' }, []).length,
+    2,
+  );
+  assert.equal(
+    filterProjects(demo.projects, { ...base, age: 'unknown' }, []).length,
+    1,
+  );
+  assert.equal(
+    filterProjects(demo.projects, { ...base, age: '90' }, []).length,
+    4,
+  );
+  assert.equal(
+    filterProjects(demo.projects, { ...base, sort: 'modified' }, []).at(-1)
+      .modified_at,
+    null,
+  );
+  const ignoredPath = demo.projects[0].path;
+  assert.equal(filterProjects(demo.projects, base, [ignoredPath]).length, 6);
+  assert.equal(
+    filterProjects(demo.projects, { ...base, ignored: true }, [ignoredPath])[0]
+      .path,
+    ignoredPath,
+  );
+  assert.equal(ageDays({ modified_at: null }), null);
+  const locked = demo.projects.find((p) => p.name === 'legacy-api');
+  assert.equal(selectableIds([locked]).length, 1);
+  assert.equal(cleanableBytes(locked), locked.items[0].bytes);
+  assert.deepEqual(selectableIds([{ ...locked, complete: false }]), []);
+  function setup(native) {
+    globalThis.nativeDev = native;
+    globalThis.devCalls = [];
+    globalThis.diskRefreshes = 0;
+    setActivePinia(createPinia());
+    return useDeveloperStore();
+  }
+  let store = setup(false);
+  store.scan = structuredClone(demo);
+  assert.equal(store.selected.size, 0);
+  const shop = store.projects[0];
+  const rust = store.projects[2];
+  store.toggle(selectableIds([shop]));
+  assert.equal(store.selectedItems.length, 2);
+  store.toggle(selectableIds([rust]));
+  store.toggle(selectableIds([shop]));
+  assert.equal(store.selectedItems.length, 1);
+  store.ignore(rust.path);
+  assert.equal(store.selectedItems.length, 0);
+  assert.ok(store.ignored.includes(rust.path));
+  store.ignore(rust.path);
+  store.persist();
+  store.toggle(['unknown', ...locked.items.map((i) => i.id)]);
+  assert.equal(store.selectedItems.length, 1);
+  await store.clean(store.selectedItems.map((i) => i.id));
+  assert.equal(globalThis.devCalls.length, 0);
+  assert.equal(store.projects.length, 7);
+  assert.match(store.notice, /不会执行删除/);
+  const scanning = store.start();
+  await new Promise((r) => setTimeout(r, 220));
+  await store.stop();
+  await scanning;
+  assert.equal(store.scan.status, 'cancelled');
+  assert.ok(store.projects.length > 0 && store.projects.length < 7);
+  assert.equal(store.scanning, false);
+  store.roots = ['~/work'];
+  store.exclusions = ['~/work/keep'];
+  store.ignore(store.projects[0].path);
+  store.persist();
+  store = setup(true);
+  assert.deepEqual(store.roots, ['~/work']);
+  assert.deepEqual(store.exclusions, ['~/work/keep']);
+  assert.equal(store.ignored.length, 1);
+  store.ignored = [];
+  let scanReads = 0;
+  globalThis.devResponder = async (command) => {
+    if (command === 'start_project_scan') return 'native-test';
+    if (command === 'get_project_scan') {
+      scanReads++;
+      return { ...structuredClone(demo), task_id: 'native-test' };
+    }
+    throw new Error(command);
+  };
+  await store.start();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(scanReads, 1);
+  assert.equal(store.scanning, false);
+  assert.equal(store.selectedItems.length, 0);
+  store.toggle(selectableIds([store.projects[0]]));
+  const ids = store.selectedItems.map((i) => i.id);
+  globalThis.devResponder = async (command) => {
+    if (command === 'clean_project_items')
+      return [
+        {
+          id: ids[0],
+          status: 'success',
+          message: 'done',
+          processed_bytes: 512,
+        },
+        {
+          id: ids[1],
+          status: 'skipped',
+          message: 'changed',
+          processed_bytes: 0,
+        },
+      ];
+    if (command === 'get_project_scan') throw new Error('refresh unavailable');
+    throw new Error(command);
+  };
+  await store.clean(ids);
+  assert.equal(globalThis.diskRefreshes, 1);
+  assert.equal(store.cleaning, false);
+  assert.equal(store.selectedItems.length, 0);
+  assert.ok(!store.projects[0].items.some((i) => i.id === ids[0]));
+  assert.equal(store.projects[0].items[0].selectable, false);
+  const call = globalThis.devCalls.find(
+    (c) => c.command === 'clean_project_items',
+  );
+  assert.deepEqual(call.args, {
+    taskId: 'native-test',
+    itemIds: ids,
+    permanentConfirmed: true,
+  });
+  assert.match(store.error, /刷新失败/);
+  console.log(
+    'Developer project filters, selections, persistence, cancellation, demo isolation and cleanup boundary passed.',
+  );
+} finally {
+  await rm(temp, { recursive: true, force: true });
+}

@@ -25,9 +25,14 @@ fn main() {
             },
         }))
         .manage(SpaceMapState::default())
+        .manage(commands::developer::DeveloperState::default())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
+            commands::developer::start_project_scan,
+            commands::developer::get_project_scan,
+            commands::developer::cancel_project_scan,
+            commands::developer::clean_project_items,
             commands::scanner::scan_system,
             commands::scanner::get_scan_progress,
             commands::scanner::cancel_scan,
