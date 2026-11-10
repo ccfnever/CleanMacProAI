@@ -19,7 +19,7 @@ export function largeEnvironments(
 ): PythonEnvironment[] {
   return environments.filter((e) => e.bytes > MIN_DISPLAY_BYTES);
 }
-export function groupProjects(projects: DevProject[]) {
+export function groupProjects(projects: DevProject[], sort = 'size') {
   const groups = new Map<string, DevProject[]>();
   for (const p of projects) {
     const directory = p.path.slice(0, p.path.lastIndexOf('/')) || '/';
@@ -27,11 +27,24 @@ export function groupProjects(projects: DevProject[]) {
     group.push(p);
     groups.set(directory, group);
   }
-  return [...groups].map(([path, projects]) => ({
-    path,
-    projects,
-    bytes: projects.reduce((n, p) => n + projectBytes(p), 0),
-  }));
+  return [...groups]
+    .map(([path, projects]) => ({
+      path,
+      projects,
+      bytes: projects.reduce((n, p) => n + projectBytes(p), 0),
+      modified_at: projects.reduce<number | null>(
+        (latest, p) =>
+          p.modified_at === null
+            ? latest
+            : Math.max(latest ?? 0, p.modified_at),
+        null,
+      ),
+    }))
+    .sort((a, b) =>
+      sort === 'size' || sort === 'size-asc'
+        ? (b.bytes - a.bytes) * (sort === 'size' ? 1 : -1)
+        : compareDates(a.modified_at, b.modified_at, sort === 'modified-desc'),
+    );
 }
 export interface DevItem {
   id: string;
@@ -91,6 +104,16 @@ export function ageDays(project: DevProject, now = Date.now()) {
     ? null
     : Math.max(0, Math.floor((now - project.modified_at * 1000) / 86_400_000));
 }
+// Unknown dates remain last in both directions.
+export function compareDates(
+  a: number | null,
+  b: number | null,
+  newestFirst: boolean,
+) {
+  if (a === null) return b === null ? 0 : 1;
+  if (b === null) return -1;
+  return newestFirst ? b - a : a - b;
+}
 export function filterProjects(
   projects: DevProject[],
   filter: ProjectFilter,
@@ -113,9 +136,14 @@ export function filterProjects(
       );
     })
     .sort((a, b) =>
-      filter.sort === 'size'
-        ? projectBytes(b) - projectBytes(a)
-        : (a.modified_at ?? Infinity) - (b.modified_at ?? Infinity),
+      filter.sort === 'size' || filter.sort === 'size-asc'
+        ? (projectBytes(b) - projectBytes(a)) *
+          (filter.sort === 'size' ? 1 : -1)
+        : compareDates(
+            a.modified_at,
+            b.modified_at,
+            filter.sort === 'modified-desc',
+          ),
     );
 }
 export function selectableIds(projects: DevProject[]) {

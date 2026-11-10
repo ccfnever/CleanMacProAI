@@ -22,6 +22,35 @@ try {
   await page.getByRole('button', { name: '重新扫描', exact: true }).waitFor();
   assert.equal(await page.locator('.project-row').count(), 7);
   assert.equal(await page.locator('.project-row input:checked').count(), 0);
+  await page.getByRole('button', { name: /按占用大小排序/ }).click();
+  assert.equal(
+    await page.locator('.project-row .name-button').first().innerText(),
+    'data-tools',
+  );
+  await page.getByRole('button', { name: /按占用大小排序/ }).click();
+  assert.equal(
+    await page.locator('.project-row .name-button').first().innerText(),
+    'desktop-app',
+  );
+  await page.getByRole('button', { name: /按最近源码修改排序/ }).click();
+  assert.equal(
+    await page.locator('.project-row .name-button').first().innerText(),
+    'travel-app',
+  );
+  await page.getByRole('button', { name: /按最近源码修改排序/ }).click();
+  assert.equal(
+    await page.locator('.project-row .name-button').first().innerText(),
+    'desktop-app',
+  );
+  assert.match(
+    await page.locator('.project-row').last().innerText(),
+    /时间未知/,
+  );
+  assert.match(
+    await page.locator('.modified-cell small').first().innerText(),
+    /\d{4}\/\d{2}\/\d{2}/,
+  );
+  await page.getByLabel('项目排序', { exact: true }).selectOption('size');
   assert.equal(await page.locator('.workspace-group').count(), 1);
   await page.locator('.workspace-heading').click();
   assert.equal(await page.locator('.project-row').count(), 0);
@@ -111,7 +140,58 @@ try {
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('dialog[open]').count(), 0);
   await page.getByRole('button', { name: '清理所选内容', exact: true }).click();
+  const clockNow = Date.now();
+  await page.clock.install({ time: clockNow });
+  await page.clock.pauseAt(clockNow + 100);
   await page.getByRole('button', { name: '永久删除', exact: true }).click();
+  await page.locator('.cleanup-progress[open]').waitFor();
+  assert.match(await page.locator('.cleanup-progress').innerText(), /动画演示/);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('.cleanup-progress[open]').count(), 1);
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const animationName = await page
+    .locator('.cleanup-orbit')
+    .evaluate((el) => getComputedStyle(el).animationName);
+  assert.match(animationName, /^cleanup-spin/);
+  await page.screenshot({
+    path: '/tmp/cleanmac-developer-qa/cleanup-animation.png',
+  });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  assert.equal(
+    await page
+      .locator('.cleanup-orbit')
+      .evaluate((el) => getComputedStyle(el).animationName),
+    'none',
+  );
+  if (process.env.AXE_MODULE) {
+    const { default: AxeBuilder } = await import(process.env.AXE_MODULE);
+    let finished = false;
+    const auditPromise = new AxeBuilder({ page })
+      .setLegacyMode()
+      .include('.cleanup-progress')
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze()
+      .finally(() => {
+        finished = true;
+      });
+    // Axe also uses browser timers. Advance them without reaching the 700 ms cleanup transition.
+    for (let tick = 0; tick < 100 && !finished; tick++) {
+      await page.clock.runFor(5);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.ok(
+      finished,
+      'cleanup dialog accessibility audit must finish before transition',
+    );
+    const audit = await auditPromise;
+    assert.deepEqual(
+      audit.violations.map((v) => v.id),
+      [],
+    );
+  }
+  await page.clock.fastForward(1000);
+  await page.clock.resume();
+  await page.locator('.cleanup-progress[open]').waitFor({ state: 'hidden' });
   await page
     .getByRole('status')
     .filter({ hasText: '演示模式不会执行删除' })
@@ -132,8 +212,14 @@ try {
     .waitFor();
   await page.getByLabel('搜索项目名称或路径').fill('');
   await page.getByLabel('最近源码修改筛选').selectOption('unknown');
+  await page.waitForFunction(
+    () => document.querySelectorAll('.project-row').length === 1,
+  );
   assert.equal(await page.locator('.project-row').count(), 1);
   await page.getByLabel('最近源码修改筛选').selectOption('all');
+  await page.waitForFunction(
+    () => document.querySelectorAll('.project-row').length === 7,
+  );
   await mkdir('/tmp/cleanmac-developer-qa', { recursive: true });
   for (const width of [1440, 1024, 800]) {
     await page.setViewportSize({ width, height: 1000 });

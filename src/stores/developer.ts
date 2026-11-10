@@ -30,6 +30,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
   const ignored = ref(stored('dev-project-ignored', []));
   const starting = ref(false);
   const cleaning = ref(false);
+  const cleanPhase = ref('');
   const error = ref('');
   const notice = ref('');
   const report = ref<ProjectCleanResult[]>([]);
@@ -189,6 +190,11 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     error.value = '';
     notice.value = '';
     cleaning.value = true;
+    report.value = [];
+    cleanPhase.value = preview
+      ? '动画演示，不会删除文件'
+      : '正在校验并清理所选目录';
+    const animationStarted = Date.now();
     try {
       if (preview) {
         notice.value =
@@ -215,16 +221,22 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
             }
           }
         }
+      cleanPhase.value = '正在更新磁盘容量';
       await useDiskStore().refreshDiskInfo();
+      cleanPhase.value = '正在更新项目列表';
       scan.value = await invoke<ProjectScan>('get_project_scan', {
         taskId: scan.value.task_id,
       });
-      notice.value =
-        '处理完成，已刷新项目列表和磁盘容量。占用估算不等于实际释放空间。';
     } catch (e) {
+      cleanPhase.value = '操作未完成';
       error.value = `清理或结果刷新失败：${String(e)}。请重新扫描核对剩余内容。`;
     } finally {
+      // Let short operations show a calm, readable transition; no invented percentage.
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, 700 - (Date.now() - animationStarted))),
+      );
       cleaning.value = false;
+      cleanPhase.value = '';
     }
   }
   return {
@@ -238,6 +250,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     ignored,
     scanning,
     cleaning,
+    cleanPhase,
     busy,
     error,
     notice,

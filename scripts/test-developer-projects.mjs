@@ -55,6 +55,7 @@ try {
     largeEnvironments,
     groupProjects,
     projectBytes,
+    compareDates,
   } = await import(pathToFileURL(join(temp, 'models.mjs')));
   const { useDeveloperStore } = await import(
     pathToFileURL(join(temp, 'store.mjs'))
@@ -89,6 +90,21 @@ try {
       .modified_at,
     null,
   );
+  for (const [sort, first] of [
+    ['size', 'desktop-app'],
+    ['size-asc', 'data-tools'],
+    ['modified', 'travel-app'],
+    ['modified-desc', 'desktop-app'],
+  ]) {
+    const sorted = filterProjects(demo.projects, { ...base, sort }, []);
+    assert.equal(sorted[0].name, first);
+    if (sort.startsWith('modified'))
+      assert.equal(sorted.at(-1).modified_at, null);
+  }
+  assert.ok(compareDates(null, 20, true) > 0);
+  assert.ok(compareDates(null, 20, false) > 0);
+  assert.ok(compareDates(10, 20, true) > 0);
+  assert.ok(compareDates(10, 20, false) < 0);
   const ignoredPath = demo.projects[0].path;
   assert.equal(filterProjects(demo.projects, base, [ignoredPath]).length, 6);
   assert.equal(
@@ -150,6 +166,42 @@ try {
     ['~/code', '~/other'],
   );
   assert.equal(grouped[0].bytes, projectBytes(demo.projects[0]));
+  const groupedFixtures = [
+    {
+      ...demo.projects[0],
+      path: '~/a/one',
+      modified_at: 10,
+      items: [{ ...demo.projects[0].items[0], bytes: MIN_DISPLAY_BYTES * 2 }],
+    },
+    {
+      ...demo.projects[0],
+      path: '~/a/two',
+      modified_at: 20,
+      items: [{ ...demo.projects[0].items[0], bytes: MIN_DISPLAY_BYTES * 2 }],
+    },
+    {
+      ...demo.projects[0],
+      path: '~/b/one',
+      modified_at: 30,
+      items: [{ ...demo.projects[0].items[0], bytes: MIN_DISPLAY_BYTES * 3 }],
+    },
+  ];
+  assert.deepEqual(
+    groupProjects(groupedFixtures, 'size').map((g) => g.path),
+    ['~/a', '~/b'],
+  );
+  assert.deepEqual(
+    groupProjects(groupedFixtures, 'size-asc').map((g) => g.path),
+    ['~/b', '~/a'],
+  );
+  assert.deepEqual(
+    groupProjects(groupedFixtures, 'modified').map((g) => g.path),
+    ['~/a', '~/b'],
+  );
+  assert.deepEqual(
+    groupProjects(groupedFixtures, 'modified-desc').map((g) => g.path),
+    ['~/b', '~/a'],
+  );
   function setup(native) {
     globalThis.nativeDev = native;
     globalThis.devCalls = [];
@@ -249,6 +301,45 @@ try {
     permanentConfirmed: true,
   });
   assert.match(store.error, /刷新失败/);
+  // Real command boundary stays busy through deletion AND both refresh stages.
+  store = setup(true);
+  store.scan = structuredClone(demo);
+  let releaseDeletion;
+  let releaseRefresh;
+  const deletion = new Promise((resolve) => {
+    releaseDeletion = resolve;
+  });
+  const refreshed = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  globalThis.devResponder = (command) =>
+    command === 'clean_project_items' ? deletion : refreshed;
+  const selectedId = store.projects[0].items[0].id;
+  const cleaning = store.clean([selectedId]);
+  assert.equal(store.cleaning, true);
+  assert.match(store.cleanPhase, /校验并清理/);
+  await store.clean([selectedId]);
+  assert.equal(globalThis.devCalls.length, 1);
+  releaseDeletion([
+    { id: selectedId, status: 'success', message: 'done', processed_bytes: 1 },
+  ]);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(store.cleaning, true);
+  assert.equal(store.cleanPhase, '正在更新项目列表');
+  releaseRefresh(structuredClone(demo));
+  await cleaning;
+  assert.equal(store.cleaning, false);
+  assert.equal(store.cleanPhase, '');
+  assert.equal(store.notice, '');
+  assert.equal(store.report.length, 1);
+  globalThis.devResponder = () => {
+    throw new Error('deletion failed');
+  };
+  await store.clean([selectedId]);
+  assert.equal(store.cleaning, false);
+  assert.equal(store.cleanPhase, '');
+  assert.match(store.error, /deletion failed/);
+  assert.equal(store.report.length, 0);
   console.log(
     'Developer project filters, selections, persistence, cancellation, demo isolation and cleanup boundary passed.',
   );

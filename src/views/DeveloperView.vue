@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import AppIcon from '../components/AppIcon.vue';
 import PythonEnvironments from '../components/PythonEnvironments.vue';
+import CleanupProgress from '../components/CleanupProgress.vue';
 import { useDeveloperStore } from '../stores/developer';
 import { formatBytes } from '../lib/demoData';
 import {
@@ -54,7 +55,7 @@ const visible = computed(() =>
     store.ignored,
   ),
 );
-const groups = computed(() => groupProjects(visible.value));
+const groups = computed(() => groupProjects(visible.value, sort.value));
 const activeProjects = computed(() =>
   store.projects.filter((p) => !store.ignored.includes(p.path)),
 );
@@ -110,6 +111,20 @@ function selectedState(p: DevProject) {
 function toggleExpanded(id: string) {
   if (expanded.value.has(id)) expanded.value.delete(id);
   else expanded.value.add(id);
+}
+function toggleSort(column: 'size' | 'modified') {
+  if (column === 'size')
+    sort.value = sort.value === 'size' ? 'size-asc' : 'size';
+  else sort.value = sort.value === 'modified' ? 'modified-desc' : 'modified';
+}
+function shortDate(p: DevProject) {
+  return p.modified_at === null
+    ? '未获取到修改时间'
+    : new Date(p.modified_at * 1000).toLocaleDateString('zh-CN', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
 }
 function modified(p: DevProject) {
   const days = ageDays(p);
@@ -334,9 +349,15 @@ async function confirmClean() {
             <option value="180">超过 180 天</option>
             <option value="unknown">时间未知</option>
           </select>
-          <select v-model="sort" aria-label="项目排序">
+          <select
+            v-model="sort"
+            aria-label="项目排序"
+            title="目录按合计占用或最近修改排序，项目在各目录内排序"
+          >
             <option value="size">占用从大到小</option>
-            <option value="modified">最久未修改优先</option>
+            <option value="size-asc">占用从小到大</option>
+            <option value="modified">修改时间从旧到新</option>
+            <option value="modified-desc">修改时间从新到旧</option>
           </select>
         </div>
         <div v-if="!ignoredTab" class="selection-tools">
@@ -351,9 +372,30 @@ async function confirmClean() {
           ><span>{{ visible.length }} 个项目 · 默认不勾选</span>
         </div>
         <div class="project-list">
-          <div class="project-columns" aria-hidden="true">
-            <span>项目 / 路径</span><span>技术类型</span
-            ><span>最近源码修改</span><span>依赖 / 缓存占用</span><span />
+          <div class="project-columns">
+            <span>项目 / 路径</span><span>技术类型</span>
+            <button
+              class="sort-heading"
+              :class="{ active: sort.startsWith('modified') }"
+              :aria-label="`按最近源码修改排序，${sort === 'modified' ? '当前从旧到新' : sort === 'modified-desc' ? '当前从新到旧' : '点击从旧到新'}`"
+              @click="toggleSort('modified')"
+            >
+              最近源码修改
+              <span aria-hidden="true">{{
+                sort === 'modified' ? '↑' : sort === 'modified-desc' ? '↓' : '↕'
+              }}</span>
+            </button>
+            <button
+              class="sort-heading"
+              :class="{ active: sort.startsWith('size') }"
+              :aria-label="`按占用大小排序，${sort === 'size' ? '当前从大到小' : sort === 'size-asc' ? '当前从小到大' : '点击从大到小'}`"
+              @click="toggleSort('size')"
+            >
+              依赖 / 缓存占用
+              <span aria-hidden="true">{{
+                sort === 'size' ? '↓' : sort === 'size-asc' ? '↑' : '↕'
+              }}</span></button
+            ><span />
           </div>
           <section
             v-for="group in groups"
@@ -413,11 +455,24 @@ async function confirmClean() {
                       e
                     }}</span>
                   </div>
-                  <time
-                    :title="exactTime(project)"
-                    :class="{ 'old-project': (ageDays(project) ?? 0) > 90 }"
-                    >{{ modified(project) }}</time
+                  <div
+                    class="modified-cell"
+                    :class="{
+                      'old-project': (ageDays(project) ?? 0) > 90,
+                      'unknown-time': project.modified_at === null,
+                    }"
                   >
+                    <time
+                      :datetime="
+                        project.modified_at === null
+                          ? undefined
+                          : new Date(project.modified_at * 1000).toISOString()
+                      "
+                      :title="exactTime(project)"
+                      >{{ modified(project) }}</time
+                    >
+                    <small>{{ shortDate(project) }}</small>
+                  </div>
                   <strong class="project-size"
                     >{{ formatBytes(projectBytes(project))
                     }}<small v-if="!project.complete">统计未完成</small
@@ -619,6 +674,13 @@ async function confirmClean() {
       </button>
     </div>
 
+    <CleanupProgress
+      :active="store.cleaning"
+      :phase="store.cleanPhase"
+      :preview="store.preview"
+      :count="pendingItems.length"
+      :bytes="pendingItems.reduce((n, i) => n + i.bytes, 0)"
+    />
     <dialog
       ref="locations"
       class="dev-dialog"
@@ -1047,7 +1109,7 @@ input:disabled {
   display: grid;
   grid-template-columns:
     minmax(180px, 2.4fr) minmax(90px, 1fr)
-    100px 100px 65px;
+    125px 115px 65px;
   gap: 12px;
   align-items: center;
   padding: 18px;
@@ -1058,7 +1120,7 @@ input:disabled {
   color: var(--text-soft);
   font-size: 10px;
 }
-.project-columns span:first-child {
+.project-columns > span:first-child {
   padding-left: 27px;
 }
 .project-row + .project-row {
@@ -1116,12 +1178,51 @@ input:disabled {
   padding: 4px 6px;
   border-radius: 4px;
 }
-.project-summary time {
-  font-size: 11px;
+.modified-cell {
+  display: grid;
+  justify-items: start;
+  gap: 6px;
+}
+.modified-cell time {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+.modified-cell.old-project time {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  border-color: transparent;
+}
+.modified-cell small {
+  font-size: 10px;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.modified-cell.unknown-time time {
+  font-weight: 500;
   color: var(--text-soft);
 }
-.project-summary time.old-project {
+.sort-heading {
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  padding: 0;
+  text-align: left;
+  font: inherit;
+  line-height: 1.5;
+}
+.sort-heading.active {
   color: var(--accent-strong);
+  font-weight: 700;
+}
+.sort-heading span {
+  margin-left: 4px;
 }
 .project-size {
   font:
@@ -1371,7 +1472,7 @@ summary {
   }
   .project-columns,
   .project-summary {
-    grid-template-columns: minmax(150px, 2fr) minmax(70px, 1fr) 80px 85px 58px;
+    grid-template-columns: minmax(150px, 2fr) minmax(70px, 1fr) 110px 95px 58px;
     gap: 8px;
     padding-inline: 12px;
   }

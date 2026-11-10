@@ -4,6 +4,7 @@ import AppIcon from './AppIcon.vue';
 import { formatBytes } from '../lib/demoData';
 import {
   largeEnvironments,
+  compareDates,
   type PythonEnvironment,
 } from '../lib/developerProjects';
 const props = defineProps<{
@@ -21,9 +22,9 @@ const visible = computed(() =>
         .includes(query.value.trim().toLowerCase()),
     )
     .sort((a, b) =>
-      sort.value === 'size'
-        ? b.bytes - a.bytes
-        : (b.created_at ?? -1) - (a.created_at ?? -1),
+      sort.value === 'size' || sort.value === 'size-asc'
+        ? (b.bytes - a.bytes) * (sort.value === 'size' ? 1 : -1)
+        : compareDates(a.created_at, b.created_at, sort.value === 'created'),
     ),
 );
 const total = computed(() => visible.value.reduce((n, e) => n + e.bytes, 0));
@@ -55,7 +56,9 @@ function created(env: PythonEnvironment) {
           placeholder="搜索环境名称或路径" /></label
       ><select v-model="sort" aria-label="虚拟环境排序">
         <option value="size">占用从大到小</option>
+        <option value="size-asc">占用从小到大</option>
         <option value="created">创建时间从新到旧</option>
+        <option value="created-asc">创建时间从旧到新</option>
       </select>
     </div>
     <div class="environment-table">
