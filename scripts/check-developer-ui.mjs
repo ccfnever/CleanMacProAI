@@ -22,7 +22,58 @@ try {
   await page.getByRole('button', { name: '重新扫描', exact: true }).waitFor();
   assert.equal(await page.locator('.project-row').count(), 7);
   assert.equal(await page.locator('.project-row input:checked').count(), 0);
+  assert.equal(await page.locator('.workspace-group').count(), 1);
+  await page.locator('.workspace-heading').click();
+  assert.equal(await page.locator('.project-row').count(), 0);
+  await page.locator('.workspace-heading').click();
+  assert.equal(await page.locator('.project-row').count(), 7);
+  await page
+    .getByRole('button', { name: 'Python 虚拟环境 2', exact: true })
+    .click();
+  assert.equal(await page.locator('.environment-table tbody tr').count(), 2);
+  assert.equal(
+    await page.locator('.environment-table input[type=checkbox]').count(),
+    0,
+  );
+  assert.match(
+    await page.locator('.environment-table').innerText(),
+    /无法获取/,
+  );
+  assert.match(await page.locator('.environment-table').innerText(), /1.80 GB/);
+  await page.getByLabel('搜索虚拟环境名称或路径').fill('ml-research');
+  assert.equal(await page.locator('.environment-table tbody tr').count(), 1);
+  await page.getByLabel('搜索虚拟环境名称或路径').fill('');
+  await page.getByLabel('虚拟环境排序').selectOption('created');
+  assert.match(
+    await page.locator('.environment-table tbody tr').first().innerText(),
+    /.venv/,
+  );
+  if (process.env.AXE_MODULE) {
+    const { default: AxeBuilder } = await import(process.env.AXE_MODULE);
+    const audit = await new AxeBuilder({ page })
+      .include('.environment-panel')
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    assert.deepEqual(
+      audit.violations.map((v) => v.id),
+      [],
+    );
+  }
+  await mkdir('/tmp/cleanmac-developer-qa', { recursive: true });
+  await page.screenshot({
+    path: '/tmp/cleanmac-developer-qa/environments.png',
+    fullPage: true,
+  });
+  await page.getByRole('button', { name: '项目清理', exact: true }).click();
   await page.getByLabel('选择项目 shop-admin', { exact: true }).check();
+  await page
+    .getByRole('button', { name: 'Python 虚拟环境 2', exact: true })
+    .click();
+  assert.match(
+    await page.locator('.dev-actionbar').innerText(),
+    /1 个已选项目被当前筛选隐藏/,
+  );
+  await page.getByRole('button', { name: '项目清理', exact: true }).click();
   await page.getByLabel('技术类型', { exact: true }).selectOption('Rust');
   assert.match(
     await page.locator('.dev-actionbar').innerText(),
@@ -48,8 +99,14 @@ try {
   assert.equal(await page.locator('dialog[open] select').count(), 0);
   if (process.env.AXE_MODULE) {
     const { default: AxeBuilder } = await import(process.env.AXE_MODULE);
-    const audit = await new AxeBuilder({ page }).include('dialog[open]').withTags(['wcag2a', 'wcag2aa']).analyze();
-    assert.deepEqual(audit.violations.map(v => v.id), []);
+    const audit = await new AxeBuilder({ page })
+      .include('dialog[open]')
+      .withTags(['wcag2a', 'wcag2aa'])
+      .analyze();
+    assert.deepEqual(
+      audit.violations.map((v) => v.id),
+      [],
+    );
   }
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('dialog[open]').count(), 0);
@@ -71,7 +128,7 @@ try {
   assert.equal(await page.locator('.project-row').count(), 7);
   await page.getByLabel('搜索项目名称或路径').fill('no-such-project');
   await page
-    .getByRole('heading', { name: '没有匹配的项目', exact: true })
+    .getByRole('heading', { name: '没有匹配的大于 50 MB 的项目', exact: true })
     .waitFor();
   await page.getByLabel('搜索项目名称或路径').fill('');
   await page.getByLabel('最近源码修改筛选').selectOption('unknown');

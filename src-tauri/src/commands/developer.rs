@@ -26,8 +26,111 @@ pub struct ProjectScan {
     pub status: String,
     pub current_path: String,
     pub projects: Vec<DevProject>,
+    pub environments: Vec<PythonEnvironment>,
     pub warnings: Vec<String>,
     pub skipped_count: u64,
+}
+pub const MIN_DISPLAY_BYTES: u64 = 50 * 1024 * 1024;
+#[derive(Clone, Serialize)]
+pub struct PythonEnvironment {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    pub bytes: u64,
+    pub created_at: Option<u64>,
+}
+fn managed_environment_roots(home: &Path) -> Vec<PathBuf> {
+    [
+        ".local/share/virtualenvs",
+        "Library/Caches/pypoetry/virtualenvs",
+        ".cache/pypoetry/virtualenvs",
+        "Library/Application Support/hatch/env/virtual",
+    ]
+    .into_iter()
+    .map(|p| home.join(p))
+    .collect()
+}
+fn is_managed_environment_path(path: &Path) -> bool {
+    dirs::home_dir().is_some_and(|home| {
+        managed_environment_roots(&home)
+            .iter()
+            .any(|p| path.starts_with(p))
+    })
+}
+fn environment_kind(root: &Path) -> Option<&'static str> {
+    if regular(&root.join("pyvenv.cfg")) {
+        Some("venv / virtualenv")
+    } else if regular(&root.join("conda-meta/history")) {
+        Some("Conda")
+    } else {
+        None
+    }
+}
+// Metadata-only accounting: no package identification, file contents or imports.
+fn measure_environment(
+    root: &Path,
+    kind: &str,
+    cancel: &AtomicBool,
+    exclusions: &[PathBuf],
+) -> Result<PythonEnvironment, String> {
+    path_safety::existing_path(root)?;
+    let metadata = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    let mut bytes = 0;
+    let mut seen = HashSet::new();
+    let mut walker = WalkDir::new(root).follow_links(false).into_iter();
+    while let Some(entry) = walker.next() {
+        cancelled(cancel)?;
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.depth() == 1
+            && kind == "Conda"
+            && matches!(entry.file_name().to_str(), Some("envs" | "pkgs"))
+        {
+            if entry.file_type().is_dir() {
+                walker.skip_current_dir();
+            }
+            continue;
+        }
+        if exclusions.iter().any(|p| entry.path().starts_with(p)) {
+            return Err("环境包含排除位置，无法完整统计".into());
+        }
+        let m = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        if placeholder(&m) {
+            return Err("环境包含云端占位内容，未读取或下载".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !m.is_symlink() && m.dev() != metadata.dev() {
+                return Err("环境包含其他挂载卷".into());
+            }
+            if !m.is_dir() && seen.insert((m.dev(), m.ino())) {
+                bytes += m.blocks() * 512;
+            }
+        }
+        #[cfg(not(unix))]
+        if !m.is_dir() {
+            bytes += m.len();
+        }
+    }
+    Ok(PythonEnvironment {
+        path: root.to_string_lossy().into(),
+        name: root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into(),
+        kind: kind.into(),
+        bytes,
+        created_at: metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|t| t.as_secs()),
+    })
+}
+fn retain_large_items(project: &mut DevProject, auth: &mut HashMap<String, Authorization>) {
+    project.items.retain(|i| i.bytes > MIN_DISPLAY_BYTES);
+    auth.retain(|id, _| project.items.iter().any(|i| &i.id == id));
 }
 #[derive(Clone, Serialize)]
 pub struct DevProject {
@@ -199,16 +302,6 @@ fn candidates(root: &Path) -> Vec<Candidate> {
             );
         }
     }
-    if has("Python") {
-        for dir in [".venv", "venv"] {
-            add(
-                dir,
-                true,
-                regular(&root.join(dir).join("pyvenv.cfg")),
-                "Python 项目清单 + pyvenv.cfg",
-            );
-        }
-    }
     if has("Rust") {
         add(
             "target",
@@ -315,6 +408,8 @@ fn generated_name(name: &str) -> bool {
             | ".next"
             | ".nuxt"
             | "vendor"
+            | "site-packages"
+            | "dist-packages"
     )
 }
 fn excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
@@ -578,6 +673,10 @@ fn analyze(
             }
             continue;
         }
+        if entry.file_type().is_dir() && environment_kind(path).is_some() {
+            walk.skip_current_dir();
+            continue;
+        }
         let name = entry.file_name().to_string_lossy();
         if entry.file_type().is_dir() && generated_name(&name) {
             if python && name == "__pycache__" {
@@ -694,7 +793,25 @@ fn run_scan(
     cancel: Arc<AtomicBool>,
 ) {
     let mut seen = HashSet::new();
-    for root in roots {
+    let mut pending: Vec<_> = roots
+        .iter()
+        .cloned()
+        .map(|root| {
+            let inventory_only = is_managed_environment_path(&root);
+            (root, inventory_only)
+        })
+        .collect();
+    if let Some(home) = dirs::home_dir() {
+        for path in managed_environment_roots(&home) {
+            if roots.iter().any(|root| path.starts_with(root))
+                && path.is_dir()
+                && path_safety::existing_path(&path).is_ok()
+            {
+                pending.push((path, true));
+            }
+        }
+    }
+    while let Some((root, inventory_only)) = pending.pop() {
         let mut walker = WalkDir::new(&root).follow_links(false).into_iter();
         while let Some(entry) = walker.next() {
             if cancel.load(Ordering::Relaxed) {
@@ -711,7 +828,11 @@ fn run_scan(
             if entry.file_type().is_symlink() {
                 continue;
             }
-            if excluded(path, &exclusions) || generated_name(&entry.file_name().to_string_lossy()) {
+            if if inventory_only {
+                exclusions.iter().any(|p| path.starts_with(p)) || !path_safety::readable(path)
+            } else {
+                excluded(path, &exclusions)
+            } {
                 if entry.file_type().is_dir() {
                     walker.skip_current_dir();
                 }
@@ -734,8 +855,37 @@ fn run_scan(
             if let Some(j) = lock(&job).as_mut() {
                 j.scan.current_path = path.to_string_lossy().into();
             }
-            if !ecosystems(path).is_empty() && seen.insert(path.to_path_buf()) {
-                let (project, auth) = analyze(path, &task, &cancel, &exclusions);
+            if let Some(kind) = environment_kind(path) {
+                walker.skip_current_dir();
+                if seen.insert(path.to_path_buf()) {
+                    match measure_environment(path, kind, &cancel, &exclusions) {
+                        Ok(env) if env.bytes > MIN_DISPLAY_BYTES => {
+                            if let Some(j) = lock(&job).as_mut() {
+                                j.scan.environments.push(env);
+                            }
+                        }
+                        Ok(_) => (),
+                        Err(e) => warning(&job, format!("{}：{e}", path.display())),
+                    }
+                    if kind == "Conda"
+                        && path.join("envs").is_dir()
+                        && path_safety::existing_path(&path.join("envs")).is_ok()
+                    {
+                        pending.push((path.join("envs"), inventory_only));
+                    }
+                }
+                continue;
+            }
+            if generated_name(&entry.file_name().to_string_lossy())
+                || entry.file_name() == "site-packages"
+                || entry.file_name() == "dist-packages"
+            {
+                walker.skip_current_dir();
+                continue;
+            }
+            if !inventory_only && !ecosystems(path).is_empty() && seen.insert(path.to_path_buf()) {
+                let (mut project, mut auth) = analyze(path, &task, &cancel, &exclusions);
+                retain_large_items(&mut project, &mut auth);
                 if project.modified_at.is_none() {
                     warning(
                         &job,
@@ -743,7 +893,9 @@ fn run_scan(
                     );
                 }
                 if let Some(j) = lock(&job).as_mut() {
-                    j.scan.projects.push(project);
+                    if !project.items.is_empty() {
+                        j.scan.projects.push(project);
+                    }
                     j.authorized.extend(auth);
                 }
             }
@@ -784,10 +936,11 @@ pub async fn start_project_scan(
     for root in roots {
         let path = path_safety::existing_path(&expand(&root))?;
         if !path.is_dir()
-            || excluded(&path, &[])
-            || path
-                .ancestors()
-                .any(|p| generated_name(&p.file_name().unwrap_or_default().to_string_lossy()))
+            || (excluded(&path, &[]) && !is_managed_environment_path(&path))
+            || (environment_kind(&path).is_none()
+                && path
+                    .ancestors()
+                    .any(|p| generated_name(&p.file_name().unwrap_or_default().to_string_lossy())))
         {
             return Err("扫描位置不是可读取的目录".into());
         }
@@ -1015,7 +1168,12 @@ mod tests {
     fn all_ecosystems_require_markers_and_preserve_project_inputs() {
         let cases = [
             ("package.json", "{}", "node_modules/a/index.js", "Node.js"),
-            ("pyproject.toml", "[project]", ".venv/pyvenv.cfg", "Python"),
+            (
+                "pyproject.toml",
+                "[project]",
+                "src/__pycache__/cache.pyc",
+                "Python",
+            ),
             ("Cargo.toml", "[package]", "target/CACHEDIR.TAG", "Rust"),
             (
                 "pom.xml",
@@ -1150,6 +1308,16 @@ mod tests {
         f.write("packages/child/Cargo.toml", "[package]");
         f.write("packages/child/target/CACHEDIR.TAG", "cached");
         f.write("source.txt", "source");
+        fs::write(
+            f.0.join("node_modules/pkg/data.bin"),
+            vec![1_u8; MIN_DISPLAY_BYTES as usize + 8192],
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("packages/child/target/data.bin"),
+            vec![1_u8; MIN_DISPLAY_BYTES as usize + 8192],
+        )
+        .unwrap();
         let state = Arc::new(Mutex::new(Some(Job {
             scan: ProjectScan {
                 task_id: "test".into(),
@@ -1352,5 +1520,136 @@ mod tests {
             assert!(!project.items[0].selectable);
         }
         assert!(f.0.join("source/private.txt").exists());
+    }
+    fn scan_fixture(f: &Fixture) -> (ProjectScan, usize) {
+        let state = Arc::new(Mutex::new(Some(Job {
+            scan: ProjectScan::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            authorized: HashMap::new(),
+            cleaning: false,
+        })));
+        run_scan(
+            state.clone(),
+            vec![f.0.clone()],
+            vec![],
+            "test".into(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let guard = lock(&state);
+        let job = guard.as_ref().unwrap();
+        (job.scan.clone(), job.authorized.len())
+    }
+    #[test]
+    fn strict_fifty_megabyte_threshold_also_removes_authorizations() {
+        let f = Fixture::new();
+        f.write("package.json", "{}");
+        f.write("node_modules/a.js", "small");
+        assert!(scan_fixture(&f).0.projects.is_empty());
+        assert_eq!(scan_fixture(&f).1, 0);
+        let (mut project, mut auth) = f.scan();
+        project.items[0].bytes = MIN_DISPLAY_BYTES;
+        retain_large_items(&mut project, &mut auth);
+        assert!(project.items.is_empty());
+        assert!(auth.is_empty());
+        let (mut project, mut auth) = f.scan();
+        project.items[0].bytes = MIN_DISPLAY_BYTES + 1;
+        retain_large_items(&mut project, &mut auth);
+        assert_eq!(project.items.len(), 1);
+        assert_eq!(auth.len(), 1);
+    }
+    #[test]
+    fn custom_named_environment_is_one_inventory_row_not_installed_projects() {
+        let f = Fixture::new();
+        f.write("pyproject.toml", "[project]");
+        f.write("custom-python/pyvenv.cfg", "version = 3.12");
+        f.write(
+            "custom-python/lib/python3.12/site-packages/fake/setup.py",
+            "should never discover me",
+        );
+        f.write(
+            "custom-python/lib/python3.12/site-packages/fake/package.json",
+            "{}",
+        );
+        fs::create_dir_all(
+            f.0.join("custom-python/lib/python3.12/site-packages/fake/node_modules"),
+        )
+        .unwrap();
+        fs::write(
+            f.0.join("custom-python/lib/python3.12/site-packages/fake/node_modules/large.bin"),
+            vec![1_u8; MIN_DISPLAY_BYTES as usize + 8192],
+        )
+        .unwrap();
+        let (scan, auth_count) = scan_fixture(&f);
+        assert!(scan.projects.is_empty());
+        assert_eq!(auth_count, 0);
+        assert_eq!(scan.environments.len(), 1);
+        let env = &scan.environments[0];
+        assert_eq!(env.name, "custom-python");
+        assert!(env.bytes > MIN_DISPLAY_BYTES);
+        assert_eq!(
+            env.created_at,
+            fs::metadata(f.0.join("custom-python"))
+                .unwrap()
+                .created()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|t| t.as_secs())
+        );
+        assert!(candidates(&f.0).is_empty());
+    }
+    #[test]
+    fn conda_children_are_separate_and_never_double_counted() {
+        let f = Fixture::new();
+        f.write("conda-meta/history", "base");
+        f.write("pkgs/cached/pyproject.toml", "cached package");
+        f.write("envs/research/conda-meta/history", "env");
+        f.write(
+            "envs/research/lib/site-packages/fake/pyproject.toml",
+            "package",
+        );
+        fs::write(
+            f.0.join("envs/research/large.bin"),
+            vec![1_u8; MIN_DISPLAY_BYTES as usize + 8192],
+        )
+        .unwrap();
+        let base = measure_environment(&f.0, "Conda", &AtomicBool::new(false), &[]).unwrap();
+        assert!(base.bytes < MIN_DISPLAY_BYTES);
+        let (scan, auth) = scan_fixture(&f);
+        assert!(scan.projects.is_empty());
+        assert_eq!(auth, 0);
+        assert_eq!(scan.environments.len(), 1);
+        assert_eq!(scan.environments[0].name, "research");
+    }
+    #[test]
+    fn environment_metadata_honors_exclusions_cancellation_and_source_timestamps() {
+        let f = Fixture::new();
+        f.write("pyproject.toml", "[project]");
+        f.write("runtime/pyvenv.cfg", "version = 3.12");
+        f.write("runtime/lib/pyproject.toml", "package");
+        assert!(measure_environment(
+            &f.0.join("runtime"),
+            "venv / virtualenv",
+            &AtomicBool::new(true),
+            &[]
+        )
+        .is_err());
+        assert!(measure_environment(
+            &f.0.join("runtime"),
+            "venv / virtualenv",
+            &AtomicBool::new(false),
+            &[f.0.join("runtime/lib")]
+        )
+        .is_err());
+        fs::File::open(f.0.join("pyproject.toml"))
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1000)),
+            )
+            .unwrap();
+        assert_eq!(f.scan().0.modified_at, Some(1000));
+        let (scan, _) = scan_fixture(&f);
+        assert!(scan.environments.is_empty());
+        assert!(scan.projects.is_empty());
     }
 }

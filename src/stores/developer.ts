@@ -3,6 +3,8 @@ import { defineStore } from 'pinia';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import {
   developerPreview,
+  largeProjects,
+  largeEnvironments,
   selectableIds,
   type ProjectScan,
   type ProjectCleanResult,
@@ -35,7 +37,10 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     () => starting.value || scan.value?.status === 'scanning',
   );
   const busy = computed(() => scanning.value || cleaning.value);
-  const projects = computed(() => scan.value?.projects ?? []);
+  const projects = computed(() => largeProjects(scan.value?.projects ?? []));
+  const environments = computed(() =>
+    largeEnvironments(scan.value?.environments ?? []),
+  );
   const selectedItems = computed(() =>
     projects.value.flatMap((p) =>
       ignored.value.includes(p.path)
@@ -107,6 +112,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
           ...data,
           status: 'scanning',
           projects: [],
+          environments: [],
           current_path: '~/code',
         };
         for (const project of data.projects) {
@@ -115,6 +121,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
           scan.value.projects.push(project);
           scan.value.current_path = project.path;
         }
+        if (!demoCancelled) scan.value.environments = data.environments;
         scan.value.status = demoCancelled ? 'cancelled' : 'completed';
         scan.value.current_path = '';
       } else {
@@ -126,6 +133,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
           task_id: taskId,
           status: 'scanning',
           projects: [],
+          environments: [],
           current_path: '',
           warnings: [],
           skipped_count: 0,
@@ -195,7 +203,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
       selected.value = new Set();
       // Apply known outcomes even if the follow-up refresh fails.
       for (const result of report.value)
-        for (const project of projects.value) {
+        for (const project of scan.value.projects) {
           if (result.status === 'success')
             project.items = project.items.filter((i) => i.id !== result.id);
           else {
@@ -223,6 +231,7 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     preview,
     scan,
     projects,
+    environments,
     selected,
     roots,
     exclusions,

@@ -2,11 +2,14 @@
 import { computed, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import AppIcon from '../components/AppIcon.vue';
+import PythonEnvironments from '../components/PythonEnvironments.vue';
 import { useDeveloperStore } from '../stores/developer';
 import { formatBytes } from '../lib/demoData';
 import {
   ageDays,
+  groupProjects,
   cleanableBytes,
+  projectBytes,
   filterProjects,
   selectableIds,
   type DevProject,
@@ -25,6 +28,12 @@ const ecosystem = ref('all');
 const age = ref('all');
 const sort = ref('size');
 const ignoredTab = ref(false);
+const environmentTab = ref(false);
+const collapsedGroups = ref(new Set<string>());
+function toggleGroup(path: string) {
+  if (collapsedGroups.value.has(path)) collapsedGroups.value.delete(path);
+  else collapsedGroups.value.add(path);
+}
 const expanded = ref(new Set<string>());
 const locations = ref<HTMLDialogElement | null>(null);
 const confirmation = ref<HTMLDialogElement | null>(null);
@@ -45,6 +54,7 @@ const visible = computed(() =>
     store.ignored,
   ),
 );
+const groups = computed(() => groupProjects(visible.value));
 const activeProjects = computed(() =>
   store.projects.filter((p) => !store.ignored.includes(p.path)),
 );
@@ -60,7 +70,7 @@ const selectedBytes = computed(() =>
 const hiddenCount = computed(
   () =>
     store.selectedProjects.filter(
-      (p) => !visible.value.some((v) => v.id === p.id),
+      (p) => environmentTab.value || !visible.value.some((v) => v.id === p.id),
     ).length,
 );
 const visibleIds = computed(() =>
@@ -182,7 +192,7 @@ async function confirmClean() {
 
 <template>
   <section class="developer-page" aria-labelledby="developer-heading">
-    <div class="developer-intro">
+    <div class="developer-intro" :class="{ 'is-compact': store.scan }">
       <div class="intro-copy">
         <span class="eyebrow"
           ><AppIcon name="code" :size="16" /> DEVELOPER WORKSPACE</span
@@ -255,237 +265,294 @@ async function confirmClean() {
     </p>
 
     <template v-if="store.scan">
-      <div class="results-heading">
-        <div>
-          <h4>
-            发现 {{ activeProjects.length }} 个项目
-            <span>· 可清理内容约 {{ formatBytes(total) }}</span>
-          </h4>
-          <p>
-            其中 {{ oldCount }} 个超过 90 天未修改。修改时间不代表最近运行时间。
-          </p>
-        </div>
-        <span class="estimate-tag">占用估算</span>
-      </div>
-      <div class="results-toolbar">
-        <div class="dev-tabs" role="group" aria-label="项目范围">
-          <button
-            :class="{ active: !ignoredTab }"
-            :aria-pressed="!ignoredTab"
-            @click="ignoredTab = false"
-          >
-            项目列表</button
-          ><button
-            :class="{ active: ignoredTab }"
-            :aria-pressed="ignoredTab"
-            @click="ignoredTab = true"
-          >
-            已忽略 {{ store.ignored.length }}
-          </button>
-        </div>
-        <label class="dev-search"
-          ><AppIcon name="search" :size="16" /><input
-            v-model="query"
-            aria-label="搜索项目名称或路径"
-            placeholder="搜索项目名称或路径"
-        /></label>
-        <select v-model="ecosystem" aria-label="技术类型">
-          <option value="all">全部技术类型</option>
-          <option v-for="e in ecosystems" :key="e">{{ e }}</option>
-        </select>
-        <select v-model="age" aria-label="最近源码修改筛选">
-          <option value="all">全部修改时间</option>
-          <option value="30">超过 30 天</option>
-          <option value="90">超过 90 天</option>
-          <option value="180">超过 180 天</option>
-          <option value="unknown">时间未知</option>
-        </select>
-        <select v-model="sort" aria-label="项目排序">
-          <option value="size">占用从大到小</option>
-          <option value="modified">最久未修改优先</option>
-        </select>
-      </div>
-      <div v-if="!ignoredTab" class="selection-tools">
-        <label
-          ><input
-            type="checkbox"
-            :checked="allChecked"
-            :indeterminate="someChecked"
-            :disabled="store.busy || !visibleIds.length"
-            @change="store.toggle(visibleIds)"
-          />选择当前结果</label
-        ><span>{{ visible.length }} 个项目 · 默认不勾选</span>
-      </div>
-      <div class="project-list">
-        <div class="project-columns" aria-hidden="true">
-          <span>项目 / 路径</span><span>技术类型</span><span>最近源码修改</span
-          ><span>可清理占用</span><span />
-        </div>
-        <article
-          v-for="project in visible"
-          :key="project.id"
-          class="project-row"
-          :class="{ 'is-expanded': expanded.has(project.id) }"
+      <div class="dev-tabs" role="group" aria-label="扫描结果类型">
+        <button
+          :class="{ active: !environmentTab }"
+          :aria-pressed="!environmentTab"
+          @click="environmentTab = false"
         >
-          <div class="project-summary">
-            <div class="project-name">
-              <input
-                v-if="!ignoredTab"
-                type="checkbox"
-                :aria-label="`选择项目 ${project.name}`"
-                :checked="selectedState(project).all"
-                :indeterminate="
-                  selectedState(project).some && !selectedState(project).all
-                "
-                :disabled="store.busy || selectedState(project).disabled"
-                @change="store.toggle(selectableIds([project]))"
-              /><span class="project-folder"
-                ><AppIcon name="folder" :size="20"
-              /></span>
-              <div>
-                <button
-                  class="name-button"
-                  :aria-expanded="expanded.has(project.id)"
-                  @click="toggleExpanded(project.id)"
-                >
-                  {{ project.name }}</button
-                ><small :title="project.path">{{ project.path }}</small>
-              </div>
-            </div>
-            <div class="project-ecosystems">
-              <span v-for="e in project.ecosystems" :key="e">{{ e }}</span>
-            </div>
-            <time
-              :title="exactTime(project)"
-              :class="{ 'old-project': (ageDays(project) ?? 0) > 90 }"
-              >{{ modified(project) }}</time
-            >
-            <strong class="project-size"
-              >{{ formatBytes(cleanableBytes(project))
-              }}<small v-if="!project.complete">统计未完成</small
-              ><small v-else-if="project.items.some((i) => !i.selectable)"
-                >含已保护内容</small
-              ></strong
-            >
+          项目清理
+        </button>
+        <button
+          :class="{ active: environmentTab }"
+          :aria-pressed="environmentTab"
+          @click="environmentTab = true"
+        >
+          Python 虚拟环境 {{ store.environments.length }}
+        </button>
+      </div>
+      <PythonEnvironments
+        v-if="environmentTab"
+        :environments="store.environments"
+        :scanning="store.scanning"
+        @reveal="reveal"
+      />
+      <template v-else>
+        <div class="results-heading">
+          <div>
+            <h4>
+              发现 {{ activeProjects.length }} 个项目
+              <span>· 可清理内容约 {{ formatBytes(total) }}</span>
+            </h4>
+            <p>
+              按父目录分组，仅显示大于 50 MB 的目录项。其中
+              {{ oldCount }} 个项目超过 90 天未修改。
+            </p>
+          </div>
+          <span class="estimate-tag">占用估算</span>
+        </div>
+        <div class="results-toolbar">
+          <div class="dev-tabs" role="group" aria-label="项目范围">
             <button
-              v-if="ignoredTab"
-              class="dev-text"
-              :disabled="store.busy"
-              @click="store.ignore(project.path)"
+              :class="{ active: !ignoredTab }"
+              :aria-pressed="!ignoredTab"
+              @click="ignoredTab = false"
             >
-              恢复</button
+              项目列表</button
             ><button
-              v-else
-              class="dev-text"
-              :aria-expanded="expanded.has(project.id)"
-              @click="toggleExpanded(project.id)"
+              :class="{ active: ignoredTab }"
+              :aria-pressed="ignoredTab"
+              @click="ignoredTab = true"
             >
-              {{ expanded.has(project.id) ? '收起' : '查看详情' }}
+              已忽略 {{ store.ignored.length }}
             </button>
           </div>
-          <div v-if="expanded.has(project.id)" class="project-details">
-            <div class="detail-heading">
-              <span>{{ exactTime(project) }}</span>
-              <div>
-                <button class="dev-text" @click="reveal(project.path)">
-                  在 Finder 中查看</button
-                ><button
-                  v-if="!ignoredTab"
-                  class="dev-text"
-                  :disabled="store.busy"
-                  @click="store.ignore(project.path)"
-                >
-                  忽略此项目
-                </button>
-              </div>
-            </div>
-            <div
-              v-for="item in project.items"
-              :key="item.id"
-              class="dependency-row"
-            >
-              <label
-                ><input
-                  type="checkbox"
-                  :aria-label="`选择 ${project.name} 的 ${item.label}`"
-                  :checked="store.selected.has(item.id)"
-                  :disabled="
-                    store.busy ||
-                    ignoredTab ||
-                    !item.selectable ||
-                    !project.complete
-                  "
-                  @change="store.toggle([item.id])"
-                /><code>{{ item.label }}</code></label
-              ><span>{{ item.kind }}</span
-              ><strong>{{
-                item.bytes
-                  ? formatBytes(item.bytes)
-                  : item.selectable
-                    ? '0 B'
-                    : '未完整统计'
-              }}</strong
-              ><small
-                >{{ item.evidence
-                }}<em v-if="item.reason">{{ item.reason }}</em></small
-              >
-            </div>
-            <p v-if="!project.items.length" class="detail-note">
-              未发现可处理的依赖或构建缓存。
-            </p>
-            <div class="restore-note">
-              <AppIcon name="shield" :size="17" />
-              <div>
-                <strong>保留源码、项目配置、锁文件和 Git 记录</strong>
-                <p>
-                  {{ project.restore_hint }}
-                  <button class="dev-text" @click="copyHint(project)">
-                    复制说明
-                  </button>
-                </p>
-              </div>
-            </div>
+          <label class="dev-search"
+            ><AppIcon name="search" :size="16" /><input
+              v-model="query"
+              aria-label="搜索项目名称或路径"
+              placeholder="搜索项目名称或路径"
+          /></label>
+          <select v-model="ecosystem" aria-label="技术类型">
+            <option value="all">全部技术类型</option>
+            <option v-for="e in ecosystems" :key="e">{{ e }}</option>
+          </select>
+          <select v-model="age" aria-label="最近源码修改筛选">
+            <option value="all">全部修改时间</option>
+            <option value="30">超过 30 天</option>
+            <option value="90">超过 90 天</option>
+            <option value="180">超过 180 天</option>
+            <option value="unknown">时间未知</option>
+          </select>
+          <select v-model="sort" aria-label="项目排序">
+            <option value="size">占用从大到小</option>
+            <option value="modified">最久未修改优先</option>
+          </select>
+        </div>
+        <div v-if="!ignoredTab" class="selection-tools">
+          <label
+            ><input
+              type="checkbox"
+              :checked="allChecked"
+              :indeterminate="someChecked"
+              :disabled="store.busy || !visibleIds.length"
+              @change="store.toggle(visibleIds)"
+            />选择当前结果</label
+          ><span>{{ visible.length }} 个项目 · 默认不勾选</span>
+        </div>
+        <div class="project-list">
+          <div class="project-columns" aria-hidden="true">
+            <span>项目 / 路径</span><span>技术类型</span
+            ><span>最近源码修改</span><span>依赖 / 缓存占用</span><span />
           </div>
-        </article>
-        <div v-if="!visible.length" class="dev-empty">
-          <AppIcon name="folder" :size="32" />
-          <h4>{{ ignoredTab ? '没有匹配的已忽略项目' : '没有匹配的项目' }}</h4>
-          <p>
-            {{
-              store.scanning
-                ? '扫描仍在继续，发现项目后会显示在这里。'
-                : '可调整筛选或扫描位置后重试。'
-            }}
-          </p>
-        </div>
-      </div>
-      <div
-        v-if="
-          ignoredTab &&
-          store.ignored.some(
-            (path) => !store.projects.some((p) => p.path === path),
-          )
-        "
-        class="ignored-other"
-      >
-        <h4>其他已忽略位置</h4>
-        <div
-          v-for="path in store.ignored.filter(
-            (path) => !store.projects.some((p) => p.path === path),
-          )"
-          :key="path"
-        >
-          <code>{{ path }}</code
-          ><button
-            class="dev-text"
-            :disabled="store.busy"
-            @click="store.ignore(path)"
+          <section
+            v-for="group in groups"
+            :key="group.path"
+            class="workspace-group"
           >
-            恢复
-          </button>
+            <button
+              class="workspace-heading"
+              :aria-expanded="!collapsedGroups.has(group.path)"
+              @click="toggleGroup(group.path)"
+            >
+              <AppIcon name="folder" :size="16" /><strong>{{
+                group.path
+              }}</strong
+              ><span
+                >{{ group.projects.length }} 个项目 · 占用
+                {{ formatBytes(group.bytes) }}</span
+              ><span>{{
+                collapsedGroups.has(group.path) ? '展开' : '收起'
+              }}</span>
+            </button>
+            <template v-if="!collapsedGroups.has(group.path)">
+              <article
+                v-for="project in group.projects"
+                :key="project.id"
+                class="project-row"
+                :class="{ 'is-expanded': expanded.has(project.id) }"
+              >
+                <div class="project-summary">
+                  <div class="project-name">
+                    <input
+                      v-if="!ignoredTab"
+                      type="checkbox"
+                      :aria-label="`选择项目 ${project.name}`"
+                      :checked="selectedState(project).all"
+                      :indeterminate="
+                        selectedState(project).some &&
+                        !selectedState(project).all
+                      "
+                      :disabled="store.busy || selectedState(project).disabled"
+                      @change="store.toggle(selectableIds([project]))"
+                    /><span class="project-folder"
+                      ><AppIcon name="folder" :size="20"
+                    /></span>
+                    <div>
+                      <button
+                        class="name-button"
+                        :aria-expanded="expanded.has(project.id)"
+                        @click="toggleExpanded(project.id)"
+                      >
+                        {{ project.name }}</button
+                      ><small :title="project.path">{{ project.path }}</small>
+                    </div>
+                  </div>
+                  <div class="project-ecosystems">
+                    <span v-for="e in project.ecosystems" :key="e">{{
+                      e
+                    }}</span>
+                  </div>
+                  <time
+                    :title="exactTime(project)"
+                    :class="{ 'old-project': (ageDays(project) ?? 0) > 90 }"
+                    >{{ modified(project) }}</time
+                  >
+                  <strong class="project-size"
+                    >{{ formatBytes(projectBytes(project))
+                    }}<small v-if="!project.complete">统计未完成</small
+                    ><small v-else-if="project.items.some((i) => !i.selectable)"
+                      >含已保护内容</small
+                    ></strong
+                  >
+                  <button
+                    v-if="ignoredTab"
+                    class="dev-text"
+                    :disabled="store.busy"
+                    @click="store.ignore(project.path)"
+                  >
+                    恢复</button
+                  ><button
+                    v-else
+                    class="dev-text"
+                    :aria-expanded="expanded.has(project.id)"
+                    @click="toggleExpanded(project.id)"
+                  >
+                    {{ expanded.has(project.id) ? '收起' : '查看详情' }}
+                  </button>
+                </div>
+                <div v-if="expanded.has(project.id)" class="project-details">
+                  <div class="detail-heading">
+                    <span>{{ exactTime(project) }}</span>
+                    <div>
+                      <button class="dev-text" @click="reveal(project.path)">
+                        在 Finder 中查看</button
+                      ><button
+                        v-if="!ignoredTab"
+                        class="dev-text"
+                        :disabled="store.busy"
+                        @click="store.ignore(project.path)"
+                      >
+                        忽略此项目
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    v-for="item in project.items"
+                    :key="item.id"
+                    class="dependency-row"
+                  >
+                    <label
+                      ><input
+                        type="checkbox"
+                        :aria-label="`选择 ${project.name} 的 ${item.label}`"
+                        :checked="store.selected.has(item.id)"
+                        :disabled="
+                          store.busy ||
+                          ignoredTab ||
+                          !item.selectable ||
+                          !project.complete
+                        "
+                        @change="store.toggle([item.id])"
+                      /><code>{{ item.label }}</code></label
+                    ><span>{{ item.kind }}</span
+                    ><strong>{{
+                      item.bytes
+                        ? formatBytes(item.bytes)
+                        : item.selectable
+                          ? '0 B'
+                          : '未完整统计'
+                    }}</strong
+                    ><small
+                      >{{ item.evidence
+                      }}<em v-if="item.reason">{{ item.reason }}</em></small
+                    >
+                  </div>
+                  <p v-if="!project.items.length" class="detail-note">
+                    未发现可处理的依赖或构建缓存。
+                  </p>
+                  <div class="restore-note">
+                    <AppIcon name="shield" :size="17" />
+                    <div>
+                      <strong>保留源码、项目配置、锁文件和 Git 记录</strong>
+                      <p>
+                        {{ project.restore_hint }}
+                        <button class="dev-text" @click="copyHint(project)">
+                          复制说明
+                        </button>
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </template>
+          </section>
+          <div v-if="!visible.length" class="dev-empty">
+            <AppIcon name="folder" :size="32" />
+            <h4>
+              {{
+                ignoredTab
+                  ? '没有匹配的已忽略项目'
+                  : '没有匹配的大于 50 MB 的项目'
+              }}
+            </h4>
+            <p>
+              {{
+                store.scanning
+                  ? '扫描仍在继续，发现项目后会显示在这里。'
+                  : '可调整筛选或扫描位置后重试。'
+              }}
+            </p>
+          </div>
         </div>
-      </div>
-      <p class="estimate-note">
+        <div
+          v-if="
+            ignoredTab &&
+            store.ignored.some(
+              (path) => !store.projects.some((p) => p.path === path),
+            )
+          "
+          class="ignored-other"
+        >
+          <h4>其他已忽略位置</h4>
+          <div
+            v-for="path in store.ignored.filter(
+              (path) => !store.projects.some((p) => p.path === path),
+            )"
+            :key="path"
+          >
+            <code>{{ path }}</code
+            ><button
+              class="dev-text"
+              :disabled="store.busy"
+              @click="store.ignore(path)"
+            >
+              恢复
+            </button>
+          </div>
+        </div>
+      </template>
+      <p v-if="!environmentTab" class="estimate-note">
         占用按本地文件估算。pnpm
         硬链接、共享文件及文件系统快照可能使实际释放空间更小。
       </p>
@@ -528,7 +595,10 @@ async function confirmClean() {
         {{ result.message }}<small>{{ result.id }}</small>
       </p>
     </details>
-    <div v-if="store.scan" class="dev-actionbar">
+    <div
+      v-if="store.scan && (!environmentTab || store.selectedItems.length)"
+      class="dev-actionbar"
+    >
       <div>
         <strong
           >已选 {{ store.selectedProjects.length }} 个项目
@@ -621,6 +691,72 @@ async function confirmClean() {
 </template>
 
 <style scoped>
+.developer-intro.is-compact {
+  padding: 18px 22px;
+}
+.is-compact .intro-terminal,
+.is-compact .eyebrow,
+.is-compact .intro-copy > p {
+  display: none;
+}
+.is-compact .intro-copy {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 20px;
+  width: 100%;
+}
+.is-compact .intro-copy h3 {
+  grid-column: 1;
+  grid-row: 1;
+  font-size: 20px;
+  margin: 0;
+}
+.is-compact .intro-actions {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+.is-compact .scope-label {
+  grid-column: 1;
+  grid-row: 2;
+}
+@media (max-width: 900px) {
+  .is-compact .intro-copy {
+    grid-template-columns: 1fr;
+    row-gap: 8px;
+  }
+  .is-compact .intro-actions {
+    grid-column: 1;
+    grid-row: 3;
+  }
+}
+
+.workspace-heading {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 0;
+  border-block: 1px solid var(--border);
+  padding: 14px 18px;
+  background: var(--surface-soft);
+  color: var(--text);
+  text-align: left;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+.workspace-heading strong {
+  overflow-wrap: anywhere;
+  flex: 1;
+}
+.workspace-heading span {
+  font-size: 11px;
+  color: var(--text-soft);
+}
+.workspace-group .project-summary {
+  padding-left: 28px;
+}
+
 .developer-page {
   max-width: 1240px;
   margin: 24px auto 0;
@@ -909,10 +1045,9 @@ input:disabled {
 .project-columns,
 .project-summary {
   display: grid;
-  grid-template-columns: minmax(180px, 2.4fr) minmax(
-      90px,
-      1fr
-    ) 100px 100px 65px;
+  grid-template-columns:
+    minmax(180px, 2.4fr) minmax(90px, 1fr)
+    100px 100px 65px;
   gap: 12px;
   align-items: center;
   padding: 18px;

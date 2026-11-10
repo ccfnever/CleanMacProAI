@@ -50,6 +50,11 @@ try {
     developerPreview,
     cleanableBytes,
     ageDays,
+    MIN_DISPLAY_BYTES,
+    largeProjects,
+    largeEnvironments,
+    groupProjects,
+    projectBytes,
   } = await import(pathToFileURL(join(temp, 'models.mjs')));
   const { useDeveloperStore } = await import(
     pathToFileURL(join(temp, 'store.mjs'))
@@ -96,6 +101,55 @@ try {
   assert.equal(selectableIds([locked]).length, 1);
   assert.equal(cleanableBytes(locked), locked.items[0].bytes);
   assert.deepEqual(selectableIds([{ ...locked, complete: false }]), []);
+  const boundary = {
+    ...demo.projects[0],
+    items: [
+      {
+        ...demo.projects[0].items[0],
+        id: 'below',
+        bytes: MIN_DISPLAY_BYTES - 1,
+      },
+      { ...demo.projects[0].items[0], id: 'equal', bytes: MIN_DISPLAY_BYTES },
+      {
+        ...demo.projects[0].items[0],
+        id: 'above',
+        bytes: MIN_DISPLAY_BYTES + 1,
+      },
+    ],
+  };
+  assert.deepEqual(
+    largeProjects([boundary])[0].items.map((i) => i.id),
+    ['above'],
+  );
+  assert.deepEqual(selectableIds([boundary]), ['above']);
+  assert.equal(projectBytes(boundary), MIN_DISPLAY_BYTES + 1);
+  assert.equal(cleanableBytes(boundary), MIN_DISPLAY_BYTES + 1);
+  assert.equal(
+    largeProjects([{ ...boundary, items: boundary.items.slice(0, 2) }]).length,
+    0,
+  );
+  assert.equal(
+    largeEnvironments([{ ...demo.environments[0], bytes: MIN_DISPLAY_BYTES }])
+      .length,
+    0,
+  );
+  assert.equal(
+    largeEnvironments([
+      { ...demo.environments[0], bytes: MIN_DISPLAY_BYTES + 1 },
+    ]).length,
+    1,
+  );
+  assert.equal(demo.environments.length, 2);
+  assert.equal(demo.environments[1].created_at, null);
+  const grouped = groupProjects([
+    demo.projects[0],
+    { ...demo.projects[1], path: '~/other/data-tools' },
+  ]);
+  assert.deepEqual(
+    grouped.map((g) => g.path),
+    ['~/code', '~/other'],
+  );
+  assert.equal(grouped[0].bytes, projectBytes(demo.projects[0]));
   function setup(native) {
     globalThis.nativeDev = native;
     globalThis.devCalls = [];
@@ -106,6 +160,10 @@ try {
   let store = setup(false);
   store.scan = structuredClone(demo);
   assert.equal(store.selected.size, 0);
+  assert.equal(store.environments.length, 2);
+  assert.ok(
+    !store.projects.some((p) => p.items.some((i) => i.label === '.venv')),
+  );
   const shop = store.projects[0];
   const rust = store.projects[2];
   store.toggle(selectableIds([shop]));
@@ -180,7 +238,8 @@ try {
   assert.equal(store.cleaning, false);
   assert.equal(store.selectedItems.length, 0);
   assert.ok(!store.projects[0].items.some((i) => i.id === ids[0]));
-  assert.equal(store.projects[0].items[0].selectable, false);
+  assert.equal(store.scan.projects[0].items[0].selectable, false);
+  assert.ok(!store.projects.some((p) => p.id === demo.projects[0].id));
   const call = globalThis.devCalls.find(
     (c) => c.command === 'clean_project_items',
   );

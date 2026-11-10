@@ -1,3 +1,38 @@
+export const MIN_DISPLAY_BYTES = 50 * 1024 * 1024;
+export interface PythonEnvironment {
+  name: string;
+  path: string;
+  kind: string;
+  bytes: number;
+  created_at: number | null;
+}
+export function largeProjects(projects: DevProject[]): DevProject[] {
+  return projects
+    .map((p) => ({
+      ...p,
+      items: p.items.filter((i) => i.bytes > MIN_DISPLAY_BYTES),
+    }))
+    .filter((p) => p.items.length > 0);
+}
+export function largeEnvironments(
+  environments: PythonEnvironment[],
+): PythonEnvironment[] {
+  return environments.filter((e) => e.bytes > MIN_DISPLAY_BYTES);
+}
+export function groupProjects(projects: DevProject[]) {
+  const groups = new Map<string, DevProject[]>();
+  for (const p of projects) {
+    const directory = p.path.slice(0, p.path.lastIndexOf('/')) || '/';
+    const group = groups.get(directory) ?? [];
+    group.push(p);
+    groups.set(directory, group);
+  }
+  return [...groups].map(([path, projects]) => ({
+    path,
+    projects,
+    bytes: projects.reduce((n, p) => n + projectBytes(p), 0),
+  }));
+}
 export interface DevItem {
   id: string;
   path: string;
@@ -23,6 +58,7 @@ export interface ProjectScan {
   status: 'scanning' | 'completed' | 'cancelled';
   current_path: string;
   projects: DevProject[];
+  environments: PythonEnvironment[];
   warnings: string[];
   skipped_count: number;
 }
@@ -40,9 +76,14 @@ export interface ProjectFilter {
   sort: string;
   ignored: boolean;
 }
+export function projectBytes(project: DevProject) {
+  return project.items
+    .filter((i) => i.bytes > MIN_DISPLAY_BYTES)
+    .reduce((n, i) => n + i.bytes, 0);
+}
 export function cleanableBytes(project: DevProject) {
   return project.items
-    .filter((i) => i.selectable)
+    .filter((i) => i.selectable && i.bytes > MIN_DISPLAY_BYTES)
     .reduce((n, i) => n + i.bytes, 0);
 }
 export function ageDays(project: DevProject, now = Date.now()) {
@@ -57,7 +98,7 @@ export function filterProjects(
   now = Date.now(),
 ) {
   const keyword = filter.query.trim().toLowerCase();
-  return projects
+  return largeProjects(projects)
     .filter((p) => {
       const days = ageDays(p, now);
       return (
@@ -73,13 +114,17 @@ export function filterProjects(
     })
     .sort((a, b) =>
       filter.sort === 'size'
-        ? cleanableBytes(b) - cleanableBytes(a)
+        ? projectBytes(b) - projectBytes(a)
         : (a.modified_at ?? Infinity) - (b.modified_at ?? Infinity),
     );
 }
 export function selectableIds(projects: DevProject[]) {
   return projects.flatMap((p) =>
-    p.complete ? p.items.filter((i) => i.selectable).map((i) => i.id) : [],
+    p.complete
+      ? p.items
+          .filter((i) => i.selectable && i.bytes > MIN_DISPLAY_BYTES)
+          .map((i) => i.id)
+      : [],
   );
 }
 export function developerPreview(): ProjectScan {
@@ -93,15 +138,7 @@ export function developerPreview(): ProjectScan {
         ['.next/cache', 0.3, true],
       ],
     ],
-    [
-      'data-tools',
-      'Python',
-      112,
-      [
-        ['.venv', 1.8, true],
-        ['src/__pycache__', 0.02, true],
-      ],
-    ],
+    ['data-tools', 'Python', 112, [['src/__pycache__', 0.08, true]]],
     ['desktop-app', 'Rust', 3, [['target', 4.1, true]]],
     [
       'billing-service',
@@ -133,6 +170,22 @@ export function developerPreview(): ProjectScan {
     ],
   ] as const;
   return {
+    environments: [
+      {
+        name: '.venv',
+        path: '~/code/data-tools/.venv',
+        kind: 'venv / virtualenv',
+        bytes: Math.round(1.8 * 1024 ** 3),
+        created_at: Math.floor(Date.now() / 1000) - 220 * 86400,
+      },
+      {
+        name: 'ml-research',
+        path: '~/miniconda3/envs/ml-research',
+        kind: 'Conda',
+        bytes: Math.round(3.6 * 1024 ** 3),
+        created_at: null,
+      },
+    ],
     task_id: 'preview',
     status: 'completed',
     current_path: '',
@@ -152,10 +205,7 @@ export function developerPreview(): ProjectScan {
         id: `${name}:${label}`,
         label,
         path: `~/code/${name}/${label}`,
-        kind:
-          label === 'node_modules' || label === '.venv'
-            ? '安装依赖'
-            : '构建缓存',
+        kind: label === 'node_modules' ? '安装依赖' : '构建缓存',
         bytes: Math.round(size * 1024 ** 3),
         selectable,
         reason: selectable
