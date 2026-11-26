@@ -181,6 +181,23 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
+    #[cfg(unix)]
+    pub fn token(&self) -> (String, String) {
+        (self.device.to_string(), self.inode.to_string())
+    }
+    pub fn from_token(device: &str, inode: &str) -> Result<Self, String> {
+        #[cfg(unix)]
+        return Ok(Self {
+            device: device.parse().map_err(|_| "无效的文件身份")?,
+            inode: inode.parse().map_err(|_| "无效的文件身份")?,
+            is_dir: true,
+        });
+        #[cfg(not(unix))]
+        {
+            let _ = (device, inode);
+            Err("当前平台不支持授权卸载".into())
+        }
+    }
     pub fn capture(path: &Path) -> Result<Self, String> {
         let path = existing_path(path)?;
         let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;

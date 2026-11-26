@@ -27,7 +27,12 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
   const selected = ref(new Set<string>());
   const roots = ref(stored('dev-project-roots', ['~']));
   const exclusions = ref(stored('dev-project-exclusions', []));
-  const ignored = ref(stored('dev-project-ignored', []));
+  // Retire the old ignore list; previously hidden projects return to the results.
+  try {
+    localStorage.removeItem('dev-project-ignored');
+  } catch {
+    /* Storage may be unavailable. */
+  }
   const starting = ref(false);
   const cleaning = ref(false);
   const cleanPhase = ref('');
@@ -44,11 +49,9 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
   );
   const selectedItems = computed(() =>
     projects.value.flatMap((p) =>
-      ignored.value.includes(p.path)
-        ? []
-        : p.items.filter(
-            (i) => i.selectable && p.complete && selected.value.has(i.id),
-          ),
+      p.items.filter(
+        (i) => i.selectable && p.complete && selected.value.has(i.id),
+      ),
     ),
   );
   const selectedProjects = computed(() =>
@@ -64,10 +67,6 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
       localStorage.setItem(
         'dev-project-exclusions',
         JSON.stringify(exclusions.value),
-      );
-      localStorage.setItem(
-        'dev-project-ignored',
-        JSON.stringify(ignored.value),
       );
     } catch {
       notice.value = '设置未能保存到本机存储，本次仍然有效。';
@@ -160,30 +159,18 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
       error.value = `停止失败：${String(e)}`;
     }
   }
-  function toggle(ids: string[]) {
+  function toggle(ids: string[], checked?: boolean) {
     if (busy.value) return;
-    const valid = new Set(
-      selectableIds(
-        projects.value.filter((p) => !ignored.value.includes(p.path)),
-      ),
-    );
+    const valid = new Set(selectableIds(projects.value));
     ids = ids.filter((id) => valid.has(id));
     const all = ids.length > 0 && ids.every((id) => selected.value.has(id));
+    const shouldSelect = checked ?? !all;
     const next = new Set(selected.value);
     for (const id of ids) {
-      if (all) next.delete(id);
-      else next.add(id);
+      if (shouldSelect) next.add(id);
+      else next.delete(id);
     }
     selected.value = next;
-  }
-  function ignore(path: string) {
-    if (busy.value) return;
-    ignored.value = ignored.value.includes(path)
-      ? ignored.value.filter((p) => p !== path)
-      : [...ignored.value, path];
-    for (const project of projects.value.filter((p) => p.path === path))
-      for (const item of project.items) selected.value.delete(item.id);
-    persist();
   }
   async function clean(ids: string[]) {
     if (busy.value || !scan.value || !ids.length) return;
@@ -247,7 +234,6 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     selected,
     roots,
     exclusions,
-    ignored,
     scanning,
     cleaning,
     cleanPhase,
@@ -261,7 +247,6 @@ export const useDeveloperStore = defineStore('developer-projects', () => {
     start,
     stop,
     toggle,
-    ignore,
     clean,
   };
 });

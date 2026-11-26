@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from "vue";
 import { storeToRefs } from "pinia";
+import { useAiStore } from "../stores/ai";
 import AppIcon from "../components/AppIcon.vue";
 import foxImage from "../assets/themes/fox.png";
 import forestImage from "../assets/themes/forest.png";
@@ -11,6 +12,7 @@ import { useThemeStore } from "../stores/theme";
 const props = defineProps<{ diskInfo: DiskInfo; dataSource: "native" | "demo" }>();
 const emit = defineEmits<{ navigate: [view: string] }>();
 
+const ai = useAiStore();
 const scannerStore = useScannerStore();
 const themeStore = useThemeStore();
 const { scanResults, totalCleanable, totalFileCount } = storeToRefs(scannerStore);
@@ -53,6 +55,12 @@ const themeGreeting = computed(() => ({
       </div>
     </section>
 
+    <button type="button" class="ai-extension-entry" @click="emit('navigate', 'settings')">
+      <span class="ai-entry-icon"><AppIcon name="code" :size="22" /></span>
+      <span><small>可选拓展 · AI 分析</small><strong>{{ ai.ready ? "模型已就绪，去空间地图看看文件用途" : "让本地 AI，帮你看懂大文件。" }}</strong><span>{{ ai.ready ? ai.label : "下载 MiniCPM5-2B，或连接本地 / 在线模型；由你选择。" }}</span></span>
+      <b>{{ ai.ready ? "管理模型" : "配置 AI" }} →</b>
+    </button>
+
     <section class="intro-panel">
       <div class="intro-copy">
         <p class="section-kicker">为什么是 CleanMacProAI</p>
@@ -90,6 +98,12 @@ const themeGreeting = computed(() => ({
 </template>
 
 <style scoped>
+.ai-extension-entry { display:flex; align-items:center; gap:16px; width:100%; margin-top:18px; padding:22px 24px; border:1px solid var(--border); border-radius:16px; color:var(--text); background:var(--surface); text-align:left; transition:180ms; }
+.ai-extension-entry:hover { border-color:var(--accent); box-shadow:var(--shadow-soft); }
+.ai-entry-icon { display:grid; place-items:center; width:46px; height:46px; flex-shrink:0; border-radius:13px; color:var(--accent); background:var(--accent-soft); }
+.ai-extension-entry small,.ai-extension-entry strong,.ai-extension-entry span > span { display:block; }
+.ai-extension-entry small { color:var(--accent); font-size:10px; font-weight:650; }.ai-extension-entry strong { margin:4px 0; font-size:17px; font-weight:600; }.ai-extension-entry span > span { color:var(--text-faint); font-size:11px; }.ai-extension-entry b { margin-left:auto; color:var(--accent); font-size:12px; white-space:nowrap; }
+
 .dashboard-page { max-width: 1240px; margin: 20px auto 0; }
 .hero-panel {
   --hero-image: none;

@@ -2,6 +2,7 @@
 import { onMounted, ref } from "vue";
 import { getVersion } from "@tauri-apps/api/app";
 import { storeToRefs } from "pinia";
+import AiSettings from "../components/AiSettings.vue";
 import AppIcon from "../components/AppIcon.vue";
 import { invokeOrDemo } from "../lib/demoData";
 import { useThemeStore, type ThemeName } from "../stores/theme";
@@ -39,6 +40,8 @@ async function openFullDiskAccess() {
       <h1>让工具更像你的空间。</h1>
       <p>主题会立即作用于整套界面并自动记住；扫描与清理的安全边界保持不变。</p>
     </header>
+
+    <AiSettings />
 
     <section class="panel theme-panel">
       <div class="panel-head">

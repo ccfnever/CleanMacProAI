@@ -7,6 +7,7 @@ const props = withDefaults(defineProps<{ name: string; size?: number; strokeWidt
 });
 
 const paths: Record<string, string[]> = {
+  download: ["M12 3v12", "m7 10 5 5 5-5", "M4 16v5h16v-5"],
   code: ["m8 6-6 6 6 6", "m16 6 6 6-6 6", "m14 3-4 18"],
   power: ["M12 3v9", "M6.3 5.7a9 9 0 1 0 11.4 0"],
   home: ["M3 10.5 12 3l9 7.5", "M5 9.5V21h14V9.5", "M9 21v-7h6v7"],

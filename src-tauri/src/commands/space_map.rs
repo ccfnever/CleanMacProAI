@@ -180,28 +180,19 @@ pub fn cancel_space_map(state: tauri::State<'_, SpaceMapState>) {
 }
 
 #[tauri::command]
-pub async fn choose_space_map_directory() -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(|| {
-        let output = std::process::Command::new("/usr/bin/osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose folder with prompt \"选择要分析的文件夹\")",
-            ])
-            .output()
-            .map_err(|error| format!("无法打开文件夹选择器：{error}"))?;
-
-        if !output.status.success() {
-            return Ok(None);
-        }
-
-        let selected = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        Ok((!selected.is_empty()).then_some(selected))
-    })
-    .await
-    .map_err(|error| format!("文件夹选择任务异常结束：{error}"))?
+pub async fn choose_space_map_directory(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("选择要分析的文件夹")
+        .pick_folder(move |folder| {
+            let selected = folder
+                .and_then(|folder| folder.into_path().ok())
+                .map(|path| path.to_string_lossy().into_owned());
+            let _ = sender.send(selected);
+        });
+    receiver.await.map_err(|_| "文件夹选择器已关闭".into())
 }
 
 #[tauri::command]

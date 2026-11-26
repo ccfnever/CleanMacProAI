@@ -8,6 +8,10 @@ import { TreemapChart } from "echarts/charts";
 import { TooltipComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import type { EChartsOption } from "echarts";
+import ScanAiPanel from '../components/ScanAiPanel.vue';
+import AiFileTip from '../components/AiFileTip.vue';
+import { analysisItem } from '../lib/analysisQueue';
+import { useAnalysisStore } from "../stores/analysis";
 import AppIcon from "../components/AppIcon.vue";
 import { layoutSpaceMap, spaceMapPreviewEntries } from "../lib/spaceMapLayout";
 import { removeSpaceMapEntry } from "../lib/spaceMapResults";
@@ -25,6 +29,7 @@ echarts.use([TreemapChart, TooltipComponent, CanvasRenderer]);
 
 type SortKey = "allocated" | "name";
 
+const analysis = useAnalysisStore();
 const themeStore = useThemeStore();
 const { currentTheme } = storeToRefs(themeStore);
 const chartElement = ref<HTMLDivElement | null>(null);
@@ -37,9 +42,11 @@ const selectedEntry = ref<SpaceMapEntry | null>(null);
 const selectedFileElement = ref<HTMLElement | null>(null);
 const stopping = ref(false);
 const trashDialog = ref<HTMLDialogElement | null>(null);
-const pendingTrash = ref<SpaceMapEntry | null>(null);
+const pendingTrash = ref<SpaceMapEntry[]>([]);
+const checkedPaths = ref<Set<string>>(new Set());
+const deletionFailures = ref<{ name: string; path: string }[]>([]);
+const deletionProgress = ref(0);
 const deleting = ref(false);
-const trashError = ref("");
 const noticeMessage = ref("");
 const listMode = ref<"directory" | "files">("directory");
 const entryIndex = computed(() => {
@@ -62,7 +69,7 @@ const result = computed<SpaceMapResult | null>(() => {
 });
 const loading = ref(false);
 
-const emit = defineEmits<{ scanning: [active: boolean] }>();
+const emit = defineEmits<{ scanning: [active: boolean]; configureAi: [] }>();
 watch(loading, (active) => emit("scanning", active), { immediate: true });
 
 const cancelled = ref(false);
@@ -86,6 +93,13 @@ const visualizationEntries = computed(() =>
     .filter((entry) => entry.allocated_size > 0),
 );
 
+const aiItems = computed(() => {
+  const files: ReturnType<typeof analysisItem>[] = [];
+  const visit = (items: SpaceMapEntry[]) => { for (const item of items) { if (!item.is_dir) files.push(analysisItem(item.path, item.allocated_size, item.name)); visit(item.children ?? []); } };
+  visit(loading.value ? progress.value.entries : scanResult.value?.entries ?? []);
+  return files;
+});
+
 const liveTiles = computed(() => layoutSpaceMap(spaceMapPreviewEntries(
   progress.value.entries, progress.value.matched_allocated_size, progress.value.root_path,
 ), liveAspectRatio.value));
@@ -98,7 +112,7 @@ const entries = computed(() => {
     ? [...entryIndex.value.values()].filter((entry) => !entry.is_dir)
     : result.value?.entries ?? [];
   const items = candidates.filter((entry) =>
-    !keyword || `${entry.name} ${entry.path}`.toLocaleLowerCase("zh-CN").includes(keyword),
+    !keyword || matchesEntry(entry, keyword),
   );
   return [...items].sort((left, right) => {
     if (sortKey.value === "name") return left.name.localeCompare(right.name, "zh-CN");
@@ -106,6 +120,36 @@ const entries = computed(() => {
     return right[field] - left[field] || left.name.localeCompare(right.name, "zh-CN");
   });
 });
+
+function matchesEntry(entry: SpaceMapEntry, keyword: string) {
+  const advice = analysis.advice(analysisItem(entry.path, entry.allocated_size, entry.name, entry.is_dir));
+  return [entry.name, entry.path, advice?.kind ?? "", advice?.reason ?? ""].some(value => value.toLocaleLowerCase("zh-CN").includes(keyword));
+}
+const visibleEntries = computed(() => entries.value.slice(0, 200));
+const checkedEntries = computed(() => [...checkedPaths.value].flatMap(path => {
+  const entry = entryIndex.value.get(path); return entry ? [entry] : [];
+}));
+// A selected directory includes descendants: confirm and send each top-level target once.
+const deletionTargets = computed(() => checkedEntries.value.filter(entry =>
+  !checkedEntries.value.some(parent => parent.is_dir && entry.path.startsWith(`${parent.path}/`))));
+const allVisibleChecked = computed(() => visibleEntries.value.length > 0 && visibleEntries.value.every(entry => checkedPaths.value.has(entry.path)));
+const someVisibleChecked = computed(() => visibleEntries.value.some(entry => checkedPaths.value.has(entry.path)));
+const pendingBytes = computed(() => pendingTrash.value.reduce((total, entry) => total + entry.allocated_size, 0));
+function toggleChecked(path: string) {
+  if (deleting.value) return;
+  const next = new Set(checkedPaths.value);
+  if (next.has(path)) next.delete(path); else next.add(path);
+  checkedPaths.value = next;
+}
+function toggleVisible() {
+  if (deleting.value) return;
+  const next = new Set(checkedPaths.value);
+  for (const entry of visibleEntries.value) {
+    if (allVisibleChecked.value) next.delete(entry.path); else next.add(entry.path);
+  }
+  checkedPaths.value = next;
+}
+watch([query, listMode, currentPath], () => { if (!deleting.value) checkedPaths.value = new Set(); });
 
 const breadcrumbItems = computed(() => {
   if (!result.value) {
@@ -179,6 +223,8 @@ function disposeChart() {
 
 async function analyze(path?: string, resetScope = false) {
   if (loading.value || deleting.value) return;
+  checkedPaths.value = new Set();
+  deletionFailures.value = [];
   const sequence = ++requestSequence;
   stopProgressPolling();
   disposeChart();
@@ -364,7 +410,15 @@ async function chooseDirectory() {
   }
   try {
     const selected = await invoke<string | null>("choose_space_map_directory");
-    if (selected) await analyze(selected, true);
+    if (selected) {
+      if (loading.value) {
+        ++requestSequence;
+        stopProgressPolling();
+        await invoke("cancel_space_map");
+        loading.value = false;
+      }
+      await analyze(selected, true);
+    }
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : String(error);
   }
@@ -388,10 +442,11 @@ async function revealInFinder(path: string) {
   }
 }
 
-async function requestTrash(entry: SpaceMapEntry) {
-  if (loading.value || deleting.value || !entryIndex.value.has(entry.path)) return;
-  pendingTrash.value = entry;
-  trashError.value = "";
+async function requestTrash(entry?: SpaceMapEntry) {
+  if (loading.value || deleting.value) return;
+  const targets = entry ? [entry] : deletionTargets.value;
+  pendingTrash.value = targets.filter(item => entryIndex.value.has(item.path));
+  if (!pendingTrash.value.length) return;
   await nextTick();
   trashDialog.value?.showModal();
 }
@@ -399,30 +454,37 @@ async function requestTrash(entry: SpaceMapEntry) {
 function cancelTrash() {
   if (deleting.value) return;
   trashDialog.value?.close();
-  pendingTrash.value = null;
-  trashError.value = "";
+  pendingTrash.value = [];
 }
 
 async function confirmTrash() {
-  const entry = pendingTrash.value;
   const snapshot = scanResult.value;
-  if (!entry || !snapshot || deleting.value) return;
+  const targets = [...pendingTrash.value];
+  if (!targets.length || !snapshot || deleting.value) return;
   deleting.value = true;
-  trashError.value = "";
+  deletionProgress.value = 0;
+  deletionFailures.value = [];
+  let removed = 0;
   try {
-    if (isNativeRuntime) {
-      await invoke("trash_space_map_entry", { path: entry.path, rootPath: snapshot.root_path });
+    for (const entry of targets) {
+      try {
+        if (isNativeRuntime) await invoke("trash_space_map_entry", { path: entry.path, rootPath: snapshot.root_path });
+        if (scanResult.value) scanResult.value = removeSpaceMapEntry(scanResult.value, entry.path);
+        checkedPaths.value = new Set([...checkedPaths.value].filter(path => path !== entry.path && !path.startsWith(`${entry.path}/`)));
+        if (selectedEntry.value?.path === entry.path || selectedEntry.value?.path.startsWith(`${entry.path}/`)) selectedEntry.value = null;
+        removed++;
+      } catch {
+        deletionFailures.value.push({ name: entry.name, path: entry.path });
+      }
+      deletionProgress.value++;
     }
-    scanResult.value = removeSpaceMapEntry(snapshot, entry.path);
-    if (selectedEntry.value?.path === entry.path || selectedEntry.value?.path.startsWith(`${entry.path}/`)) selectedEntry.value = null;
     if (currentPath.value !== snapshot.root_path && !entryIndex.value.has(currentPath.value)) currentPath.value = snapshot.root_path;
+    checkedPaths.value = new Set(deletionFailures.value.map(entry => entry.path));
     noticeMessage.value = isNativeRuntime
-      ? `“${entry.name}”已移入废纸篓，可在 Finder 的废纸篓中恢复。`
-      : `预览已移除“${entry.name}”，未操作本机文件。`;
+      ? `已将 ${removed} 项移入废纸篓，可在废纸篓中恢复。${deletionFailures.value.length ? ` ${deletionFailures.value.length} 项未完成，已保留勾选。` : ''}`
+      : `预览已移除 ${removed} 项，未操作本机文件。`;
     trashDialog.value?.close();
-    pendingTrash.value = null;
-  } catch (error) {
-    trashError.value = error instanceof Error ? error.message : String(error);
+    pendingTrash.value = [];
   } finally {
     deleting.value = false;
   }
@@ -591,7 +653,7 @@ onBeforeUnmount(() => {
         <button type="button" class="secondary-button" :disabled="loading || deleting" @click="analyze(scanResult?.root_path, true)">
           <AppIcon name="refresh" :size="16" /> 重新分析
         </button>
-        <button type="button" class="primary-button" :disabled="loading || deleting" @click="chooseDirectory">
+        <button type="button" class="primary-button" :disabled="deleting" @click="chooseDirectory">
           <AppIcon name="folder" :size="17" /> 扫描范围
         </button>
       </div>
@@ -609,6 +671,7 @@ onBeforeUnmount(() => {
       <span :class="['source-chip', { native: source === 'native' }]">{{ source === "native" ? "本机扫描结果" : "界面预览数据" }}</span>
     </div>
 
+    <ScanAiPanel scope="空间地图" :items="aiItems" :scanning="loading" :cached="!!scanResult" @configure="emit('configureAi')" />
     <section v-if="loading" class="live-scan" aria-live="polite">
       <header class="live-scan-head">
         <div class="live-title"><span class="live-dot"></span><div><strong>正在寻找磁盘占用 ≥ {{ thresholdLabel }} 的文件</strong><small>{{ progress.current_path || "正在打开扫描范围…" }}</small></div></div>
@@ -675,9 +738,11 @@ onBeforeUnmount(() => {
         <header class="directory-toolbar">
           <div><h2>{{ listMode === "files" ? "整个扫描范围的大文件" : "当前文件夹 · 从大到小" }}</h2><p>已忽略 {{ formatCount(result.ignored_file_count) }} 个小文件，让结果更聚焦</p></div>
           <div class="list-controls">
-            <button type="button" :class="['mode-button', { active: listMode === 'directory' }]" @click="listMode = 'directory'; query = ''">当前目录</button>
-            <button type="button" :class="['mode-button', { active: listMode === 'files' }]" @click="listMode = 'files'; query = ''">大文件排行</button>
-            <label class="search-field"><AppIcon name="search" :size="15" /><input v-model="query" type="search" :placeholder="listMode === 'files' ? '搜索整个范围的文件' : '搜索当前目录'"></label>
+            <div class="list-mode" role="group" aria-label="文件列表范围">
+            <button type="button" :aria-pressed="listMode === 'directory'" :class="['mode-button', { active: listMode === 'directory' }]" @click="listMode = 'directory'; query = ''">当前目录</button>
+            <button type="button" :aria-pressed="listMode === 'files'" :class="['mode-button', { active: listMode === 'files' }]" @click="listMode = 'files'; query = ''">大文件排行</button>
+            </div>
+            <label class="search-field"><AppIcon name="search" :size="15" /><input v-model="query" type="search" aria-label="筛选文件名称、路径或 AI 解读" placeholder="名称、路径或 AI 解读"></label>
             <select v-model="sortKey" aria-label="目录排序方式">
               <option value="allocated">按磁盘占用</option>
               <option value="name">按名称</option>
@@ -685,18 +750,35 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-      <aside v-if="selectedEntry" ref="selectedFileElement" class="selected-file" aria-label="所选文件详情">
-        <div><strong>{{ selectedEntry.name }} · {{ formatBytes(selectedEntry.allocated_size) }}</strong><p>{{ selectedEntry.path }}</p></div>
-        <button type="button" class="secondary-button" @click="browseDirectory(selectedEntry.path.slice(0, selectedEntry.path.lastIndexOf('/')) || '/')">查看所在目录</button>
-        <button type="button" class="secondary-button" @click="revealInFinder(selectedEntry.path)">在 Finder 中显示</button>
-        <button type="button" class="secondary-button" @click="selectedEntry = null">关闭</button>
-      </aside>
+        <aside v-if="selectedEntry" ref="selectedFileElement" class="selected-file" aria-label="所选文件详情">
+          <span class="detail-icon"><AppIcon name="file" :size="22" /></span>
+          <div class="detail-content">
+            <div class="detail-heading"><strong>{{ selectedEntry.name }}</strong><span>{{ formatBytes(selectedEntry.allocated_size) }}</span></div>
+            <p class="detail-path">{{ selectedEntry.path }}</p>
+            <div class="detail-actions">
+              <button type="button" @click="browseDirectory(selectedEntry.path.slice(0, selectedEntry.path.lastIndexOf('/')) || '/')"><AppIcon name="folder" :size="14" />查看所在目录</button>
+              <button type="button" @click="revealInFinder(selectedEntry.path)"><AppIcon name="eye" :size="14" />在 Finder 中显示</button>
+            </div>
+          </div>
+          <button type="button" class="detail-close" aria-label="关闭文件详情" @click="selectedEntry = null">×</button>
+        </aside>
+
+        <div v-if="checkedEntries.length" class="batch-toolbar" role="region" aria-label="批量文件操作">
+          <div><strong>已选 {{ checkedEntries.length }} 项</strong><span>{{ formatBytes(deletionTargets.reduce((sum, entry) => sum + entry.allocated_size, 0)) }} · 切换范围或筛选时清空选择</span></div>
+          <button type="button" class="secondary-button" :disabled="deleting" @click="checkedPaths = new Set()">取消选择</button>
+          <button type="button" class="primary-button" :disabled="deleting" @click="requestTrash()"><AppIcon name="trash" :size="15" />移入废纸篓</button>
+        </div>
+        <div v-if="deletionFailures.length" class="batch-failures" role="status">
+          <strong>{{ deletionFailures.length }} 项暂未能移入废纸篓</strong><p>文件可能受保护、已移动或访问受限。可在 Finder 中检查后重试。</p>
+          <ul><li v-for="item in deletionFailures" :key="item.path"><span :title="item.path">{{ item.name }}</span><button type="button" @click="revealInFinder(item.path)">在 Finder 中查看</button></li></ul>
+        </div>
 
         <div class="directory-table" role="table" aria-label="目录占用明细">
           <div class="directory-row table-head" role="row">
-            <span role="columnheader">文件夹或文件</span><span role="columnheader">磁盘占用</span><span role="columnheader">内容</span><span role="columnheader">操作</span>
+            <span role="columnheader"><input type="checkbox" aria-label="选择当前显示的文件" :checked="allVisibleChecked" :indeterminate="someVisibleChecked && !allVisibleChecked" :disabled="deleting || !visibleEntries.length" @change="toggleVisible" /></span><span role="columnheader">文件夹或文件</span><span role="columnheader">{{ listMode === 'files' ? 'AI 文件解读' : '内容' }}</span><span role="columnheader">磁盘占用</span><span role="columnheader">操作</span>
           </div>
-          <div v-for="entry in entries.slice(0, 200)" :key="entry.path" class="directory-row" role="row">
+          <div v-for="entry in visibleEntries" :key="entry.path" :class="['directory-row', { checked: checkedPaths.has(entry.path) }]" role="row">
+            <span role="cell"><input type="checkbox" :aria-label="`选择 ${entry.name}`" :checked="checkedPaths.has(entry.path)" :disabled="deleting" @change="toggleChecked(entry.path)" /></span>
             <span role="cell" class="entry-name-cell">
               <button type="button" class="entry-name" :aria-label="`${entry.is_dir ? '查看文件夹' : '查看文件'} ${entry.name}`" @click="openEntry(entry)">
                 <span class="entry-icon"><AppIcon :name="entry.is_dir ? 'folder' : 'file'" :size="17" /></span>
@@ -704,8 +786,13 @@ onBeforeUnmount(() => {
                 <AppIcon v-if="entry.is_dir" name="chevron" :size="13" />
               </button>
             </span>
+            <span class="entry-count" role="cell">
+              <template v-if="listMode === 'files'">
+                <AiFileTip pending :item="analysisItem(entry.path, entry.allocated_size, entry.name)" />
+              </template>
+              <template v-else>{{ formatCount(entry.file_count) }} 个文件</template>
+            </span>
             <span class="entry-size" role="cell"><strong>{{ formatBytes(entry.allocated_size) }}</strong><small>{{ percentage(entry) }}</small></span>
-            <span class="entry-count" role="cell">{{ formatCount(entry.file_count) }} 个文件</span>
             <span class="entry-actions" role="cell">
               <button type="button" class="row-action" :aria-label="`在 Finder 中显示 ${entry.name}`" title="在 Finder 中显示" @click="revealInFinder(entry.path)"><AppIcon name="eye" :size="17" /></button>
               <button type="button" class="row-action trash-action" :disabled="deleting" :aria-label="`删除 ${entry.name}`" title="删除 · 移入废纸篓" @click="requestTrash(entry)"><AppIcon name="trash" :size="17" /></button>
@@ -719,16 +806,15 @@ onBeforeUnmount(() => {
       <p class="method-note">本次按磁盘占用筛选不小于 {{ formatThreshold(result.minimum_file_size) }} 的文件。占用来自文件系统的已分配空间；APFS 克隆和快照可能共享或保留数据块，删除后可释放空间不一定等于此数值。</p>
     </template>
     <dialog ref="trashDialog" class="trash-dialog" aria-labelledby="trash-title" aria-describedby="trash-description" @cancel.prevent="cancelTrash">
-      <template v-if="pendingTrash">
-        <h2 id="trash-title">将“{{ pendingTrash.name }}”移入废纸篓？</h2>
-        <p id="trash-description">{{ pendingTrash.is_dir ? '这个文件夹及其全部内容（包括未显示的小文件）都会移入废纸篓。' : '这个文件将移入废纸篓。' }}可从废纸篓恢复。</p>
-        <p class="trash-path">{{ pendingTrash.path }}</p>
-        <p class="trash-size">当前结果中的磁盘占用：{{ formatBytes(pendingTrash.allocated_size) }}</p>
+      <template v-if="pendingTrash.length">
+        <h2 id="trash-title">将 {{ pendingTrash.length }} 项移入废纸篓？</h2>
+        <p id="trash-description">所选文件可从废纸篓恢复。{{ pendingTrash.some(entry => entry.is_dir) ? '所选文件夹及全部内容（包括未显示的小文件）都会一并移入；父子项目只处理一次。' : '' }}</p>
+        <ul class="trash-targets"><li v-for="item in pendingTrash" :key="item.path"><strong>{{ item.name }}</strong><span>{{ item.path }}</span></li></ul>
+        <p class="trash-size">当前结果中的磁盘占用：{{ formatBytes(pendingBytes) }}</p>
         <p v-if="!isNativeRuntime" class="demo-trash-note">预览模式：仅模拟移除，不会操作本机文件。</p>
-        <p v-if="trashError" class="error-banner" role="alert">{{ trashError }}</p>
         <div class="trash-dialog-actions">
           <button type="button" class="secondary-button" :disabled="deleting" autofocus @click="cancelTrash">取消</button>
-          <button type="button" class="primary-button danger-button" :disabled="deleting" @click="confirmTrash">{{ deleting ? '正在移入废纸篓…' : '确认移入废纸篓' }}</button>
+          <button type="button" class="primary-button danger-button" :disabled="deleting" @click="confirmTrash">{{ deleting ? `正在处理 ${deletionProgress} / ${pendingTrash.length}…` : '确认移入废纸篓' }}</button>
         </div>
       </template>
     </dialog>
@@ -737,15 +823,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.partial-banner { padding: 12px 16px; border-radius: 10px; color: var(--accent-strong); background: var(--accent-soft); font-size: 12px; }
-.selected-file { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 14px 0; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
-.selected-file > div { flex: 1; min-width: 0; }
-.selected-file p { overflow-wrap: anywhere; color: var(--text-soft); font-size: 11px; }
-.mode-button { padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-soft); font-size: 11px; }
-.mode-button.active { color: var(--accent-strong); background: var(--accent-soft); }
-button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.summary-strip strong, .entry-size, .live-metrics strong { font-variant-numeric: tabular-nums; }
-.list-controls { flex-wrap: wrap; }
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
+
 
 .space-page { max-width: 1240px; margin: 0 auto; padding-top: 34px; }
 .space-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 30px; margin-bottom: 24px; }
@@ -829,14 +908,38 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
 .accuracy-note strong { font-size: 11px; }
 .accuracy-note span { margin-top: 2px; color: var(--text-soft); font-size: 10px; }
 .accuracy-note button { align-self: center; flex: 0 0 auto; padding: 6px 9px; border: 1px solid var(--border); border-radius: 8px; color: var(--accent-strong); background: var(--surface); font-size: 10px; font-weight: 700; }
+.list-mode { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-soft); }
+.mode-button { min-height: 30px; padding: 0 12px; border: 0; border-radius: 7px; color: var(--text-soft); background: transparent; font-size: 11px; cursor: pointer; }
+.mode-button.active { color: var(--accent-strong); background: var(--accent-soft); font-weight: 700; }
+.mode-button:hover:not(.active) { color: var(--text); background: var(--surface); }
+.mode-button:focus-visible, .detail-actions button:focus-visible, .detail-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.selected-file { display: flex; align-items: flex-start; gap: 12px; margin: 0 0 12px; padding: 16px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.detail-icon { display: grid; place-items: center; flex: 0 0 40px; height: 40px; color: var(--accent); background: var(--accent-soft); border-radius: 10px; }
+.detail-content { flex: 1; min-width: 0; }
+.detail-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; }
+.detail-heading strong { font-size: 13px; overflow-wrap: anywhere; }
+.detail-heading > span { color: var(--text-soft); font-size: 11px; white-space: nowrap; }
+.detail-path { margin: 6px 0 12px; color: var(--text-faint); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.detail-actions button, .batch-failures button { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border: 1px solid var(--border); border-radius: 7px; color: var(--text-soft); background: var(--surface-soft); font-size: 11px; cursor: pointer; }
+.detail-close { flex: 0 0 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; color: var(--text-faint); background: transparent; font-size: 22px; cursor: pointer; }
+.detail-close:hover { color: var(--text); background: var(--surface-soft); }
+.batch-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
+.batch-toolbar > div { flex: 1; min-width: 190px; display: grid; gap: 4px; }
+.batch-toolbar strong { font-size: 12px; }.batch-toolbar span { font-size: 10px; color: var(--text-faint); }
+.directory-row input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.directory-row.checked { background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface)); }
+.batch-failures { margin-bottom: 12px; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-soft); font-size: 12px; }
+.batch-failures p { color: var(--text-soft); font-size: 11px; }.batch-failures ul { padding: 0; list-style: none; }.batch-failures li { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0; }.batch-failures li span { overflow-wrap: anywhere; }
+.trash-targets { max-height: 220px; overflow: auto; padding: 0; list-style: none; }.trash-targets li { padding: 10px; border-bottom: 1px solid var(--border); }.trash-targets strong { display: block; font-size: 12px; }.trash-targets span { display: block; margin-top: 4px; font-size: 10px; color: var(--text-faint); overflow-wrap: anywhere; }
 .directory-section { margin-top: 28px; }
 .directory-toolbar { margin-bottom: 12px; }
-.list-controls { display: flex; gap: 8px; }
+.list-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .search-field { display: flex; align-items: center; gap: 7px; width: 200px; min-height: 35px; padding: 0 10px; border: 1px solid var(--border); border-radius: 9px; color: var(--text-faint); background: var(--surface); }
 .search-field input { width: 100%; border: 0; outline: 0; color: var(--text); background: transparent; font-size: 11px; }
 .list-controls select { min-height: 35px; padding: 0 9px; border: 1px solid var(--border); border-radius: 9px; color: var(--text-soft); background: var(--surface); font-size: 10px; }
 .directory-table { overflow: hidden; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-soft); }
-.directory-row { display: grid; grid-template-columns: minmax(180px, 1fr) minmax(130px, .45fr) 90px 76px; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 5px 13px; border: 0; border-bottom: 1px solid var(--border); color: var(--text); background: transparent; text-align: left; }
+.directory-row { display: grid; grid-template-columns: 22px minmax(180px, 1fr) minmax(130px, .45fr) 130px 76px; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 5px 13px; border: 0; border-bottom: 1px solid var(--border); color: var(--text); background: transparent; text-align: left; }
 .directory-row:not(.table-head):hover { background: var(--surface-soft); }
 .directory-row:last-of-type { border-bottom: 0; }
 .table-head { min-height: 36px; color: var(--text-faint); background: var(--surface-soft); font-size: 9px; font-weight: 800; letter-spacing: .035em; }
@@ -873,7 +976,6 @@ button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px s
   .summary-strip { grid-template-columns: repeat(2, 1fr); }
   .summary-strip > div:nth-child(2) { border-right: 0; }
   .summary-strip > div:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
-  .directory-row { grid-template-columns: minmax(160px, 1fr) 130px 76px; }
-  .directory-row > :nth-child(3) { display: none; }
+  .directory-row { grid-template-columns: 20px minmax(130px, 1fr) 105px 100px 70px; gap:8px; }
 }
 </style>

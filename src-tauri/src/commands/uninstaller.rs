@@ -3,6 +3,7 @@
 use super::{
     deletion,
     path_safety::{self, FileIdentity},
+    uninstall_authorization,
 };
 use crate::models::{CleanError, CleanReport, DeletionMode, FileInfo, InstalledApp};
 use plist::Value;
@@ -114,7 +115,7 @@ fn uninstall_app_blocking(
     let (app, app_identity) = resolve_app_for_uninstall(&bundle_id, app_path)?;
 
     if app.is_system_app {
-        return Err("Refusing to uninstall a system application".to_string());
+        return Err("此应用受 macOS 保护，不能卸载".to_string());
     }
 
     let mut targets = vec![app.app_path.clone()];
@@ -129,11 +130,20 @@ fn uninstall_app_blocking(
 
     for (index, target) in targets.into_iter().enumerate() {
         let path = expand_home(&target);
+        let needs_authorization = index == 0
+            && mode == DeletionMode::Permanent
+            && path.parent() == Some(Path::new("/Applications"))
+            && uninstall_authorization::needs_authorization(&path);
         let validated = validate_uninstall_target(&path).and_then(|path| {
             if index == 0 {
                 validate_application_path(&path)?;
             }
-            path_safety::validate_tree(&path, |_| false)
+            if needs_authorization {
+                // The helper performs the full tree check as administrator.
+                Ok(path)
+            } else {
+                path_safety::validate_tree(&path, |_| false)
+            }
         });
         let path = match validated {
             Ok(path) => path,
@@ -169,7 +179,24 @@ fn uninstall_app_blocking(
         };
         let size = path_size(&path);
         let count = path_count_for_report(&path);
-        let result = deletion::execute(&path, &identity, mode);
+        let result = if needs_authorization {
+            uninstall_authorization::remove_with_authorization(&path, &identity)
+        } else {
+            let result = deletion::execute(&path, &identity, mode);
+            // Recheck ACL changes only for this selected top-level bundle.
+            if index == 0
+                && mode == DeletionMode::Permanent
+                && path.parent() == Some(Path::new("/Applications"))
+                && result.as_ref().is_err_and(|reason| {
+                    reason.contains("Permission denied")
+                        || reason.contains("Operation not permitted")
+                })
+            {
+                uninstall_authorization::remove_with_authorization(&path, &identity)
+            } else {
+                result
+            }
+        };
 
         match result {
             Ok(()) => {
@@ -297,11 +324,22 @@ fn read_app_bundle(path: &Path, include_details: bool) -> Option<InstalledApp> {
     } else {
         None
     };
-    let is_system_app = app_path.starts_with("/System/")
-        || bundle_id.starts_with("com.apple.")
-        || bundle_id == "com.cleanmacproai.desktop";
+    let is_system_app = uninstall_authorization::protected_app(path, &bundle_id);
 
     Some(InstalledApp {
+        is_app_store: path.join("Contents/_MASReceipt/receipt").is_file(),
+        is_ios_app: dictionary
+            .get("LSRequiresIPhoneOS")
+            .and_then(Value::as_boolean)
+            == Some(true)
+            || dictionary
+                .get("CFBundleSupportedPlatforms")
+                .and_then(Value::as_array)
+                .is_some_and(|platforms| {
+                    platforms.iter().any(|value| {
+                        matches!(value.as_string(), Some("iPhoneOS" | "iPhoneSimulator"))
+                    })
+                }),
         name,
         bundle_id,
         app_path,
@@ -716,6 +754,26 @@ mod tests {
             resolve_app_for_uninstall("fake.id", Some(home.to_string_lossy().into_owned()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn source_and_platform_use_bundle_evidence() {
+        let root = std::env::temp_dir().join(format!(
+            "cleanmac-classification-{}.app",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join("Contents")).unwrap();
+        fs::write(root.join("Contents/Info.plist"), r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleName</key><string>iPad named Mac App</string><key>CFBundleIdentifier</key><string>com.apple.fixture</string></dict></plist>"#).unwrap();
+        let app = read_app_bundle(&root, false).unwrap();
+        assert!(!app.is_app_store);
+        assert!(!app.is_ios_app);
+        fs::create_dir_all(root.join("Contents/_MASReceipt")).unwrap();
+        fs::write(root.join("Contents/_MASReceipt/receipt"), "fixture").unwrap();
+        fs::write(root.join("Contents/Info.plist"), r#"<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleName</key><string>Notes</string><key>CFBundleIdentifier</key><string>org.fixture.notes</string><key>LSRequiresIPhoneOS</key><true/></dict></plist>"#).unwrap();
+        let app = read_app_bundle(&root, false).unwrap();
+        assert!(app.is_app_store);
+        assert!(app.is_ios_app);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

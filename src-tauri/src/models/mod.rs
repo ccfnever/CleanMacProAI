@@ -92,6 +92,8 @@ pub struct CleanError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstalledApp {
+    pub is_app_store: bool,
+    pub is_ios_app: bool,
     /// 应用名称
     pub name: String,
     /// Bundle ID
@@ -226,4 +228,7 @@ pub struct ScanProgress {
     pub scanned_files: u64,
     /// 已发现可清理大小
     pub found_bytes: u64,
+    /// Completed categories available before the whole scan finishes.
+    #[serde(default)]
+    pub categories: Vec<CategoryResult>,
 }

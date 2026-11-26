@@ -8,7 +8,7 @@ const { chromium } = await import(process.env.PLAYWRIGHT_MODULE ? `${process.env
  const page=await browser.newPage({viewport:{width:1280,height:850}});const errors=[];page.on('pageerror',e=>errors.push(e.message));
  await page.addInitScript(()=>{
  window.isTauri=true;window.calls={};window.pending={};
- window.__TAURI_INTERNALS__={invoke:async(command)=>{
+ window.__TAURI_INTERNALS__={transformCallback:()=>1,invoke:async(command)=>{
  window.calls[command]=(window.calls[command]||0)+1;
  if(command==='get_disk_info')return {volume_name:'Test',total_bytes:1000,available_bytes:500,usage_percent:50};
  if(command==='get_space_map_progress') throw Error('poll unavailable');

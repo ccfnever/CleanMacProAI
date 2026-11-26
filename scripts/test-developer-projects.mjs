@@ -12,6 +12,7 @@ const memory = new Map();
 globalThis.localStorage = {
   getItem: (key) => memory.get(key) ?? null,
   setItem: (key, value) => memory.set(key, value),
+  removeItem: (key) => memory.delete(key),
 };
 try {
   for (const [source, name] of [
@@ -46,6 +47,7 @@ try {
   );
   const {
     filterProjects,
+    batchProjects,
     selectableIds,
     developerPreview,
     cleanableBytes,
@@ -63,30 +65,41 @@ try {
   const demo = developerPreview();
   const base = {
     query: '',
-    ecosystem: 'all',
-    age: 'all',
     sort: 'size',
-    ignored: false,
   };
-  assert.equal(filterProjects(demo.projects, base, []).length, 7);
+  assert.equal(filterProjects(demo.projects, base).length, 7);
   assert.equal(
-    filterProjects(demo.projects, { ...base, query: 'SHOP' }, [])[0].name,
+    filterProjects(demo.projects, { ...base, query: 'SHOP' })[0].name,
     'shop-admin',
   );
-  assert.equal(
-    filterProjects(demo.projects, { ...base, ecosystem: 'Node.js' }, []).length,
-    2,
+  assert.equal(batchProjects(demo.projects, 90).length, 4);
+  assert.equal(batchProjects(demo.projects, 180).length, 2);
+  assert.equal(batchProjects(demo.projects, 365).length, 0);
+  assert.equal(batchProjects(demo.projects, 0).length, 7);
+  const now = Date.now();
+  const dated = [null, 90, 91, 180, 181, 365, 366].map((days, index) => ({
+    ...demo.projects[0],
+    id: String(index),
+    modified_at: days === null ? null : (now - days * 86400000) / 1000,
+  }));
+  assert.deepEqual(
+    batchProjects(dated, 365, now).map((p) => p.id),
+    ['6'],
+  );
+  assert.deepEqual(
+    batchProjects(dated, 180, now).map((p) => p.id),
+    ['4', '5', '6'],
+  );
+  assert.deepEqual(
+    batchProjects(dated, 90, now).map((p) => p.id),
+    ['2', '3', '4', '5', '6'],
   );
   assert.equal(
-    filterProjects(demo.projects, { ...base, age: 'unknown' }, []).length,
-    1,
+    batchProjects([{ ...dated[6], complete: false }], 90, now).length,
+    0,
   );
   assert.equal(
-    filterProjects(demo.projects, { ...base, age: '90' }, []).length,
-    4,
-  );
-  assert.equal(
-    filterProjects(demo.projects, { ...base, sort: 'modified' }, []).at(-1)
+    filterProjects(demo.projects, { ...base, sort: 'modified' }).at(-1)
       .modified_at,
     null,
   );
@@ -96,7 +109,7 @@ try {
     ['modified', 'travel-app'],
     ['modified-desc', 'desktop-app'],
   ]) {
-    const sorted = filterProjects(demo.projects, { ...base, sort }, []);
+    const sorted = filterProjects(demo.projects, { ...base, sort });
     assert.equal(sorted[0].name, first);
     if (sort.startsWith('modified'))
       assert.equal(sorted.at(-1).modified_at, null);
@@ -105,13 +118,6 @@ try {
   assert.ok(compareDates(null, 20, false) > 0);
   assert.ok(compareDates(10, 20, true) > 0);
   assert.ok(compareDates(10, 20, false) < 0);
-  const ignoredPath = demo.projects[0].path;
-  assert.equal(filterProjects(demo.projects, base, [ignoredPath]).length, 6);
-  assert.equal(
-    filterProjects(demo.projects, { ...base, ignored: true }, [ignoredPath])[0]
-      .path,
-    ignoredPath,
-  );
   assert.equal(ageDays({ modified_at: null }), null);
   const locked = demo.projects.find((p) => p.name === 'legacy-api');
   assert.equal(selectableIds([locked]).length, 1);
@@ -209,7 +215,9 @@ try {
     setActivePinia(createPinia());
     return useDeveloperStore();
   }
+  memory.set('dev-project-ignored', JSON.stringify([demo.projects[0].path]));
   let store = setup(false);
+  assert.equal(memory.has('dev-project-ignored'), false);
   store.scan = structuredClone(demo);
   assert.equal(store.selected.size, 0);
   assert.equal(store.environments.length, 2);
@@ -223,10 +231,17 @@ try {
   store.toggle(selectableIds([rust]));
   store.toggle(selectableIds([shop]));
   assert.equal(store.selectedItems.length, 1);
-  store.ignore(rust.path);
+  store.toggle(selectableIds([rust]));
   assert.equal(store.selectedItems.length, 0);
-  assert.ok(store.ignored.includes(rust.path));
-  store.ignore(rust.path);
+  store.toggle(selectableIds([shop]), true);
+  store.toggle(selectableIds([shop]), true);
+  assert.equal(
+    store.selectedItems.length,
+    2,
+    'explicit selection is idempotent',
+  );
+  store.toggle(selectableIds([shop]), false);
+  assert.equal(store.selectedItems.length, 0);
   store.persist();
   store.toggle(['unknown', ...locked.items.map((i) => i.id)]);
   assert.equal(store.selectedItems.length, 1);
@@ -243,13 +258,11 @@ try {
   assert.equal(store.scanning, false);
   store.roots = ['~/work'];
   store.exclusions = ['~/work/keep'];
-  store.ignore(store.projects[0].path);
   store.persist();
   store = setup(true);
   assert.deepEqual(store.roots, ['~/work']);
   assert.deepEqual(store.exclusions, ['~/work/keep']);
-  assert.equal(store.ignored.length, 1);
-  store.ignored = [];
+  assert.equal(store.ignored, undefined);
   let scanReads = 0;
   globalThis.devResponder = async (command) => {
     if (command === 'start_project_scan') return 'native-test';

@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import ScanAiPanel from '../components/ScanAiPanel.vue';
+import AiFileTip from '../components/AiFileTip.vue';
+import { analysisItem } from '../lib/analysisQueue';
+
+import { computed, nextTick, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import AppIcon from '../components/AppIcon.vue';
 import PythonEnvironments from '../components/PythonEnvironments.vue';
@@ -8,6 +12,7 @@ import { useDeveloperStore } from '../stores/developer';
 import { formatBytes } from '../lib/demoData';
 import {
   ageDays,
+  batchProjects,
   groupProjects,
   cleanableBytes,
   projectBytes,
@@ -18,17 +23,39 @@ import {
 } from '../lib/developerProjects';
 
 const store = useDeveloperStore();
-const emit = defineEmits<{ scanning: [active: boolean] }>();
+const aiItems = computed(() => [
+  ...store.projects.filter(project => project.complete).flatMap(project => [analysisItem(project.path, 0, `${project.name} · ${project.ecosystems.join(" / ")} 项目`, true), ...project.items.map(item => analysisItem(item.path, item.bytes, item.label, true))]),
+  ...store.environments.map(env => analysisItem(env.path, env.bytes, `Python环境 ${env.name}`, true)),
+]);
+const emit = defineEmits<{ scanning: [active: boolean]; configureAi: [] }>();
 watch(
   () => store.scanning,
   (active) => emit('scanning', active),
   { immediate: true },
 );
 const query = ref('');
-const ecosystem = ref('all');
-const age = ref('all');
 const sort = ref('size');
-const ignoredTab = ref(false);
+const selectionAge = ref(0);
+const selectionRanges = [
+  { days: 0, label: '全部' },
+  { days: 365, label: '1 年以前' },
+  { days: 180, label: '半年以前' },
+  { days: 90, label: '3 个月以前' },
+];
+const searchOpen = ref(false);
+const searchInput = ref<HTMLInputElement | null>(null);
+const searchButton = ref<HTMLButtonElement | null>(null);
+async function openSearch() {
+  searchOpen.value = true;
+  await nextTick();
+  searchInput.value?.focus();
+}
+async function closeSearch() {
+  query.value = '';
+  searchOpen.value = false;
+  await nextTick();
+  searchButton.value?.focus();
+}
 const environmentTab = ref(false);
 const collapsedGroups = ref(new Set<string>());
 function toggleGroup(path: string) {
@@ -43,22 +70,10 @@ const exclusionDraft = ref('');
 const pendingItems = ref<DevItem[]>([]);
 const pendingProjectCount = ref(0);
 const visible = computed(() =>
-  filterProjects(
-    store.projects,
-    {
-      query: query.value,
-      ecosystem: ecosystem.value,
-      age: age.value,
-      sort: sort.value,
-      ignored: ignoredTab.value,
-    },
-    store.ignored,
-  ),
+  filterProjects(store.projects, { query: query.value, sort: sort.value }),
 );
 const groups = computed(() => groupProjects(visible.value, sort.value));
-const activeProjects = computed(() =>
-  store.projects.filter((p) => !store.ignored.includes(p.path)),
-);
+const activeProjects = computed(() => store.projects);
 const total = computed(() =>
   activeProjects.value.reduce((n, p) => n + cleanableBytes(p), 0),
 );
@@ -74,8 +89,12 @@ const hiddenCount = computed(
       (p) => environmentTab.value || !visible.value.some((v) => v.id === p.id),
     ).length,
 );
-const visibleIds = computed(() =>
-  ignoredTab.value ? [] : selectableIds(visible.value),
+const batchTargets = computed(() =>
+  batchProjects(visible.value, selectionAge.value),
+);
+const visibleIds = computed(() => selectableIds(batchTargets.value));
+const eligibleCount = computed(
+  () => batchTargets.value.filter((p) => selectableIds([p]).length).length,
 );
 const allChecked = computed(
   () =>
@@ -86,15 +105,6 @@ const someChecked = computed(
   () =>
     !allChecked.value && visibleIds.value.some((id) => store.selected.has(id)),
 );
-const ecosystems = [
-  'Node.js',
-  'Python',
-  'Rust',
-  'Java / Kotlin',
-  '.NET',
-  'Swift',
-  'Dart / Flutter',
-];
 const reportCounts = computed(() => ({
   success: store.report.filter((r) => r.status === 'success').length,
   skipped: store.report.filter((r) => r.status === 'skipped').length,
@@ -107,6 +117,11 @@ function selectedState(p: DevProject) {
     some: ids.some((id) => store.selected.has(id)),
     disabled: !ids.length,
   };
+}
+function selectRange(days: number) {
+  if (store.busy) return;
+  selectionAge.value = days;
+  store.toggle(selectableIds(batchProjects(visible.value, days)), true);
 }
 function toggleExpanded(id: string) {
   if (expanded.value.has(id)) expanded.value.delete(id);
@@ -206,59 +221,7 @@ async function confirmClean() {
 </script>
 
 <template>
-  <section class="developer-page" aria-labelledby="developer-heading">
-    <div class="developer-intro" :class="{ 'is-compact': store.scan }">
-      <div class="intro-copy">
-        <span class="eyebrow"
-          ><AppIcon name="code" :size="16" /> DEVELOPER WORKSPACE</span
-        >
-        <h3 id="developer-heading">让旧项目轻装待命</h3>
-        <p>
-          找出暂时不用的开发项目，清理依赖和构建缓存。<br />保留源码，再次开发时重新安装依赖或构建。
-        </p>
-        <div class="intro-actions">
-          <button
-            v-if="!store.scanning"
-            class="dev-primary"
-            :disabled="store.busy"
-            @click="store.start"
-          >
-            <AppIcon name="scan" :size="17" />{{
-              store.scan ? '重新扫描' : '扫描开发项目'
-            }}
-          </button>
-          <button v-else class="dev-secondary" @click="store.stop">
-            停止扫描
-          </button>
-          <button
-            class="dev-secondary"
-            :disabled="store.busy"
-            @click="openLocations"
-          >
-            <AppIcon name="folder" :size="16" />扫描位置
-          </button>
-        </div>
-        <small class="scope-label"
-          >{{
-            store.roots.length === 1 && store.roots[0] === '~'
-              ? '扫描范围：当前用户目录'
-              : `扫描范围：${store.roots.length} 个位置`
-          }}<template v-if="store.exclusions.length">
-            · 排除 {{ store.exclusions.length }} 个位置</template
-          ></small
-        >
-      </div>
-      <div class="intro-terminal" aria-hidden="true">
-        <span class="terminal-dots">● ● ●</span>
-        <p>~/your-next-idea</p>
-        <div><span>保留</span> src/ &nbsp; .git/ &nbsp; lockfiles</div>
-        <div class="terminal-muted">
-          <span>整理</span> dependencies &amp; caches
-        </div>
-        <strong>代码留下，空间腾出来。</strong>
-      </div>
-    </div>
-
+  <section class="developer-page" aria-label="开发项目清理">
     <p v-if="store.preview" class="dev-notice">
       当前为交互演示，项目和占用均为示例，不会访问或删除本机文件。
     </p>
@@ -279,8 +242,14 @@ async function confirmClean() {
       扫描已停止，以下是已发现的部分结果。未完成统计的项目不可清理。
     </p>
 
-    <template v-if="store.scan">
-      <div class="dev-tabs" role="group" aria-label="扫描结果类型">
+    <ScanAiPanel scope="开发项目" :items="aiItems" :scanning="store.scanning" :cached="!!store.scan" @configure="emit('configureAi')" />
+    <div class="workspace-controls">
+      <div
+        v-if="store.scan"
+        class="dev-tabs"
+        role="group"
+        aria-label="扫描结果类型"
+      >
         <button
           :class="{ active: !environmentTab }"
           :aria-pressed="!environmentTab"
@@ -296,6 +265,40 @@ async function confirmClean() {
           Python 虚拟环境 {{ store.environments.length }}
         </button>
       </div>
+      <span v-else class="workspace-caption">依赖与构建缓存</span>
+      <div class="scan-actions">
+        <span class="scope-label"
+          >{{
+            store.roots.length === 1 && store.roots[0] === '~'
+              ? '当前用户目录'
+              : `${store.roots.length} 个扫描位置`
+          }}<template v-if="store.exclusions.length">
+            · 排除 {{ store.exclusions.length }} 项</template
+          ></span
+        >
+        <button
+          class="dev-secondary"
+          :disabled="store.busy"
+          @click="openLocations"
+        >
+          <AppIcon name="folder" :size="15" />扫描位置
+        </button>
+        <button
+          v-if="!store.scanning"
+          class="dev-primary"
+          :disabled="store.busy"
+          @click="store.start"
+        >
+          <AppIcon name="scan" :size="16" />{{
+            store.scan ? '重新扫描' : '扫描开发项目'
+          }}
+        </button>
+        <button v-else class="dev-secondary" @click="store.stop">
+          停止扫描
+        </button>
+      </div>
+    </div>
+    <template v-if="store.scan">
       <PythonEnvironments
         v-if="environmentTab"
         :environments="store.environments"
@@ -316,64 +319,77 @@ async function confirmClean() {
           </div>
           <span class="estimate-tag">占用估算</span>
         </div>
-        <div class="results-toolbar">
-          <div class="dev-tabs" role="group" aria-label="项目范围">
-            <button
-              :class="{ active: !ignoredTab }"
-              :aria-pressed="!ignoredTab"
-              @click="ignoredTab = false"
+        <div class="selection-tools">
+          <div class="batch-controls">
+            <label
+              ><input
+                type="checkbox"
+                aria-label="选择当前范围"
+                :checked="allChecked"
+                :indeterminate="someChecked"
+                :disabled="store.busy || !visibleIds.length"
+                @change="store.toggle(visibleIds)"
+              />全选</label
             >
-              项目列表</button
-            ><button
-              :class="{ active: ignoredTab }"
-              :aria-pressed="ignoredTab"
-              @click="ignoredTab = true"
+            <div
+              class="selection-ranges"
+              role="group"
+              aria-label="批量选择时间范围"
             >
-              已忽略 {{ store.ignored.length }}
-            </button>
+              <button
+                v-for="range in selectionRanges"
+                :key="range.days"
+                :aria-pressed="selectionAge === range.days"
+                :class="{ active: selectionAge === range.days }"
+                :title="
+                  range.days
+                    ? `最近源码修改超过 ${range.days} 天`
+                    : '当前搜索结果中的全部可清理项目'
+                "
+                :disabled="store.busy"
+                @click="selectRange(range.days)"
+              >
+                {{ range.label }}
+              </button>
+            </div>
           </div>
-          <label class="dev-search"
-            ><AppIcon name="search" :size="16" /><input
-              v-model="query"
-              aria-label="搜索项目名称或路径"
-              placeholder="搜索项目名称或路径"
-          /></label>
-          <select v-model="ecosystem" aria-label="技术类型">
-            <option value="all">全部技术类型</option>
-            <option v-for="e in ecosystems" :key="e">{{ e }}</option>
-          </select>
-          <select v-model="age" aria-label="最近源码修改筛选">
-            <option value="all">全部修改时间</option>
-            <option value="30">超过 30 天</option>
-            <option value="90">超过 90 天</option>
-            <option value="180">超过 180 天</option>
-            <option value="unknown">时间未知</option>
-          </select>
-          <select
-            v-model="sort"
-            aria-label="项目排序"
-            title="目录按合计占用或最近修改排序，项目在各目录内排序"
+          <span role="status"
+            >{{
+              selectionAge ? `源码超过 ${selectionAge} 天未修改 · ` : ''
+            }}可选 {{ eligibleCount }} 个项目</span
           >
-            <option value="size">占用从大到小</option>
-            <option value="size-asc">占用从小到大</option>
-            <option value="modified">修改时间从旧到新</option>
-            <option value="modified-desc">修改时间从新到旧</option>
-          </select>
-        </div>
-        <div v-if="!ignoredTab" class="selection-tools">
-          <label
-            ><input
-              type="checkbox"
-              :checked="allChecked"
-              :indeterminate="someChecked"
-              :disabled="store.busy || !visibleIds.length"
-              @change="store.toggle(visibleIds)"
-            />选择当前结果</label
-          ><span>{{ visible.length }} 个项目 · 默认不勾选</span>
         </div>
         <div class="project-list">
           <div class="project-columns">
-            <span>项目 / 路径</span><span>技术类型</span>
+            <div class="project-search-heading">
+              <template v-if="!searchOpen"
+                ><span>项目 / 路径</span
+                ><button
+                  ref="searchButton"
+                  class="search-toggle"
+                  aria-label="展开项目搜索"
+                  :aria-expanded="false"
+                  @click="openSearch"
+                >
+                  <AppIcon name="search" :size="15" /></button
+              ></template>
+              <div v-else class="column-search">
+                <AppIcon name="search" :size="14" /><input
+                  ref="searchInput"
+                  v-model="query"
+                  aria-label="搜索项目名称或路径"
+                  placeholder="搜索名称或路径"
+                  @keydown.esc.stop="closeSearch"
+                /><button
+                  class="search-toggle"
+                  aria-label="关闭并清空项目搜索"
+                  @click="closeSearch"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+            <span class="ecosystem-heading">技术类型</span>
             <button
               class="sort-heading"
               :class="{ active: sort.startsWith('modified') }"
@@ -427,7 +443,6 @@ async function confirmClean() {
                 <div class="project-summary">
                   <div class="project-name">
                     <input
-                      v-if="!ignoredTab"
                       type="checkbox"
                       :aria-label="`选择项目 ${project.name}`"
                       :checked="selectedState(project).all"
@@ -447,7 +462,7 @@ async function confirmClean() {
                         @click="toggleExpanded(project.id)"
                       >
                         {{ project.name }}</button
-                      ><small :title="project.path">{{ project.path }}</small>
+                      ><AiFileTip :item="analysisItem(project.path, 0, `${project.name} · ${project.ecosystems.join(' / ')} 项目`, true)" /><small :title="project.path">{{ project.path }}</small>
                     </div>
                   </div>
                   <div class="project-ecosystems">
@@ -481,14 +496,6 @@ async function confirmClean() {
                     ></strong
                   >
                   <button
-                    v-if="ignoredTab"
-                    class="dev-text"
-                    :disabled="store.busy"
-                    @click="store.ignore(project.path)"
-                  >
-                    恢复</button
-                  ><button
-                    v-else
                     class="dev-text"
                     :aria-expanded="expanded.has(project.id)"
                     @click="toggleExpanded(project.id)"
@@ -501,14 +508,7 @@ async function confirmClean() {
                     <span>{{ exactTime(project) }}</span>
                     <div>
                       <button class="dev-text" @click="reveal(project.path)">
-                        在 Finder 中查看</button
-                      ><button
-                        v-if="!ignoredTab"
-                        class="dev-text"
-                        :disabled="store.busy"
-                        @click="store.ignore(project.path)"
-                      >
-                        忽略此项目
+                        在 Finder 中查看
                       </button>
                     </div>
                   </div>
@@ -523,13 +523,10 @@ async function confirmClean() {
                         :aria-label="`选择 ${project.name} 的 ${item.label}`"
                         :checked="store.selected.has(item.id)"
                         :disabled="
-                          store.busy ||
-                          ignoredTab ||
-                          !item.selectable ||
-                          !project.complete
+                          store.busy || !item.selectable || !project.complete
                         "
                         @change="store.toggle([item.id])"
-                      /><code>{{ item.label }}</code></label
+                      /><code>{{ item.label }}</code><AiFileTip :item="analysisItem(item.path, item.bytes, item.label, true)" /></label
                     ><span>{{ item.kind }}</span
                     ><strong>{{
                       item.bytes
@@ -564,46 +561,14 @@ async function confirmClean() {
           </section>
           <div v-if="!visible.length" class="dev-empty">
             <AppIcon name="folder" :size="32" />
-            <h4>
-              {{
-                ignoredTab
-                  ? '没有匹配的已忽略项目'
-                  : '没有匹配的大于 50 MB 的项目'
-              }}
-            </h4>
+            <h4>没有匹配的大于 50 MB 的项目</h4>
             <p>
               {{
                 store.scanning
                   ? '扫描仍在继续，发现项目后会显示在这里。'
-                  : '可调整筛选或扫描位置后重试。'
+                  : '可调整搜索或扫描位置后重试。'
               }}
             </p>
-          </div>
-        </div>
-        <div
-          v-if="
-            ignoredTab &&
-            store.ignored.some(
-              (path) => !store.projects.some((p) => p.path === path),
-            )
-          "
-          class="ignored-other"
-        >
-          <h4>其他已忽略位置</h4>
-          <div
-            v-for="path in store.ignored.filter(
-              (path) => !store.projects.some((p) => p.path === path),
-            )"
-            :key="path"
-          >
-            <code>{{ path }}</code
-            ><button
-              class="dev-text"
-              :disabled="store.busy"
-              @click="store.ignore(path)"
-            >
-              恢复
-            </button>
           </div>
         </div>
       </template>
@@ -733,7 +698,7 @@ async function confirmClean() {
         {{ formatBytes(pendingItems.reduce((n, i) => n + i.bytes, 0)) }}。
       </p>
       <div class="confirm-warning">
-        项目源码和配置将保留。再次开发需要重新下载依赖或构建；依赖目录中的手工修改会丢失，无法从废纸篓恢复。
+        项目源码和配置将保留。再次开发需要重新下载依赖或构建；所选依赖和构建目录中的手工修改会丢失，无法从废纸篓恢复。
       </div>
       <details>
         <summary>查看全部目标路径（{{ pendingItems.length }}）</summary>
@@ -753,45 +718,7 @@ async function confirmClean() {
 </template>
 
 <style scoped>
-.developer-intro.is-compact {
-  padding: 18px 22px;
-}
-.is-compact .intro-terminal,
-.is-compact .eyebrow,
-.is-compact .intro-copy > p {
-  display: none;
-}
-.is-compact .intro-copy {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: 20px;
-  width: 100%;
-}
-.is-compact .intro-copy h3 {
-  grid-column: 1;
-  grid-row: 1;
-  font-size: 20px;
-  margin: 0;
-}
-.is-compact .intro-actions {
-  grid-column: 2;
-  grid-row: 1 / 3;
-}
-.is-compact .scope-label {
-  grid-column: 1;
-  grid-row: 2;
-}
-@media (max-width: 900px) {
-  .is-compact .intro-copy {
-    grid-template-columns: 1fr;
-    row-gap: 8px;
-  }
-  .is-compact .intro-actions {
-    grid-column: 1;
-    grid-row: 3;
-  }
-}
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
 
 .workspace-heading {
   width: 100%;
@@ -824,47 +751,8 @@ async function confirmClean() {
   margin: 24px auto 0;
   min-width: 0;
   display: grid;
-  gap: 20px;
+  gap: 16px;
   padding-bottom: 10px;
-}
-.developer-intro {
-  display: flex;
-  justify-content: space-between;
-  gap: 28px;
-  padding: 30px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 18px;
-}
-.eyebrow {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 10px;
-  letter-spacing: 1.8px;
-  font-weight: 700;
-  color: var(--accent);
-}
-.intro-copy h3 {
-  font-size: 28px;
-  letter-spacing: -0.7px;
-  margin: 12px 0;
-}
-.intro-copy p {
-  font-size: 13px;
-  line-height: 1.9;
-  color: var(--text-soft);
-  margin: 0 0 20px;
-}
-.intro-actions {
-  display: flex;
-  gap: 10px;
-}
-.scope-label {
-  display: block;
-  margin-top: 11px;
-  color: var(--text-soft);
-  font-size: 11px;
 }
 button,
 input,
@@ -912,43 +800,6 @@ summary:focus-visible {
 .dev-danger {
   background: var(--danger);
   color: #fff;
-}
-.intro-terminal {
-  background: var(--surface-soft);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 20px;
-  align-self: center;
-  min-width: 275px;
-  font:
-    11px/1.9 ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    monospace;
-  color: var(--text-soft);
-  transform: rotate(-1deg);
-}
-.terminal-dots {
-  letter-spacing: 4px;
-  color: var(--accent);
-  font-size: 8px;
-}
-.intro-terminal p {
-  margin: 11px 0;
-  color: var(--text);
-}
-.intro-terminal div span {
-  margin-right: 10px;
-  color: var(--success);
-}
-.intro-terminal .terminal-muted span {
-  color: var(--accent);
-}
-.intro-terminal strong {
-  display: block;
-  margin-top: 20px;
-  color: var(--text);
-  font: 600 12px sans-serif;
 }
 .dev-notice,
 .dev-error {
@@ -1022,12 +873,6 @@ summary:focus-visible {
   font-size: 10px;
   color: var(--text-soft);
 }
-.results-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 9px;
-}
 .dev-tabs {
   display: flex;
   background: var(--surface-soft);
@@ -1047,46 +892,129 @@ summary:focus-visible {
   color: var(--accent-strong);
   box-shadow: var(--shadow-soft);
 }
-.dev-search {
+.workspace-controls,
+.scan-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 170px;
-  padding: 9px 10px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  border-radius: 8px;
+  gap: 10px;
+  flex-wrap: wrap;
 }
-.dev-search input {
-  background: none;
-  border: 0;
-  outline: none;
-  min-width: 0;
-  width: 100%;
-  color: var(--text);
-  font-size: 11px;
+.workspace-controls {
+  justify-content: space-between;
 }
-.results-toolbar select {
-  padding: 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--text);
-  background: var(--surface);
+.workspace-caption {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+.scope-label {
+  color: var(--text-soft);
   font-size: 11px;
+  margin-right: 5px;
+}
+.scan-actions .dev-primary,
+.scan-actions .dev-secondary {
+  padding: 9px 12px;
 }
 .selection-tools {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 11px;
+  gap: 12px;
+  flex-wrap: wrap;
   color: var(--text-soft);
-  margin: -4px 0 -10px;
+  font-size: 11px;
 }
-.selection-tools label {
+.batch-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.batch-controls label {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--text);
+  font-weight: 600;
+}
+.selection-ranges {
+  display: flex;
+  gap: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface-soft);
+  padding: 3px;
+  border-radius: 9px;
+}
+.selection-ranges button {
+  border: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--text-soft);
+  background: transparent;
+  font-size: 11px;
+  transition:
+    background 0.15s,
+    color 0.15s;
+}
+.selection-ranges button.active {
+  background: var(--accent-strong);
+  color: white;
+}
+.selection-ranges button:hover:not(.active) {
+  background: var(--surface);
+  color: var(--text);
+}
+.project-search-heading,
+.column-search {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.project-search-heading {
+  padding-left: 10px;
+}
+.search-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent-strong);
+  font-size: 18px;
+}
+.search-toggle:hover {
+  background: var(--accent-soft);
+}
+.column-search {
+  width: 100%;
+  padding-left: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+}
+.column-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.column-search input:focus,
+.column-search input:focus-visible {
+  outline: none;
+}
+.column-search input {
+  min-width: 0;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  padding: 5px 0;
+  font-size: 11px;
 }
 input[type='checkbox'] {
   width: 15px;
@@ -1345,8 +1273,7 @@ input:disabled {
   line-height: 1.9;
 }
 .scan-warnings,
-.cleanup-report,
-.ignored-other {
+.cleanup-report {
   padding: 14px;
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1361,15 +1288,6 @@ input:disabled {
 .cleanup-report small {
   display: block;
   color: var(--text-soft);
-}
-.ignored-other div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px;
-}
-.ignored-other code {
-  overflow-wrap: anywhere;
 }
 summary {
   cursor: pointer;
@@ -1467,9 +1385,6 @@ summary {
   margin-block: 8px;
 }
 @media (max-width: 1100px) {
-  .intro-terminal {
-    display: none;
-  }
   .project-columns,
   .project-summary {
     grid-template-columns: minmax(150px, 2fr) minmax(70px, 1fr) 110px 95px 58px;
@@ -1484,13 +1399,21 @@ summary {
   }
 }
 @media (max-width: 900px) {
-  .developer-intro {
-    padding: 22px;
-  }
-  .intro-copy h3 {
-    font-size: 24px;
-  }
   .project-columns {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 12px;
+  }
+  .project-columns > .ecosystem-heading,
+  .project-columns > span:last-child {
+    display: none;
+  }
+  .project-search-heading {
+    padding-left: 0;
+  }
+  .workspace-controls {
+    gap: 12px;
+  }
+  .scope-label {
     display: none;
   }
   .project-summary {

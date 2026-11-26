@@ -41,6 +41,8 @@ export type InvokeResult<T> =
   | { source: "error"; error: string };
 
 export interface InstalledApp {
+  is_app_store?: boolean;
+  is_ios_app?: boolean;
   name: string;
   bundle_id: string;
   app_path: string;

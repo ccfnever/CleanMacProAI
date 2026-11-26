@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import AiFileTip from './AiFileTip.vue';
+import { analysisItem } from '../lib/analysisQueue';
 import { computed, ref } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { formatBytes } from '../lib/demoData';
@@ -75,7 +77,7 @@ function created(env: PythonEnvironment) {
         <tbody>
           <tr v-for="env in visible" :key="env.path">
             <td>
-              <strong>{{ env.name }}</strong
+              <AiFileTip :item="analysisItem(env.path, env.bytes, `Python环境 ${env.name}`, true)" /><strong>{{ env.name }}</strong
               ><small>{{ env.path }}</small>
             </td>
             <td>{{ env.kind }}</td>
@@ -111,6 +113,8 @@ function created(env: PythonEnvironment) {
   </section>
 </template>
 <style scoped>
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
+
 .environment-panel {
   display: grid;
   gap: 16px;

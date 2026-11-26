@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { storeToRefs } from "pinia";
+import { useAiStore } from "./stores/ai";
 import Sidebar from "./components/Sidebar.vue";
 import AppIcon from "./components/AppIcon.vue";
 import DashboardView from "./views/DashboardView.vue";
@@ -45,6 +46,7 @@ function changeTheme(event: Event) {
 
 onMounted(async () => {
   themeStore.initializeTheme();
+  void useAiStore().initialize();
   await diskStore.refreshDiskInfo();
 });
 </script>
@@ -82,11 +84,11 @@ onMounted(async () => {
       <Transition name="view-fade" mode="out-in">
         <KeepAlive>
           <DashboardView v-if="currentView === 'dashboard'" key="dashboard" :disk-info="diskInfo" :data-source="dataSource" @navigate="navigate" />
-          <ScannerView v-else-if="currentView === 'scanner'" key="scanner" @scanning="scanningViews.scanner = $event" />
-          <SpaceMapView v-else-if="currentView === 'space-map'" key="space-map" @scanning="scanningViews['space-map'] = $event" />
-          <DeveloperView v-else-if="currentView === 'developer'" key="developer" @scanning="scanningViews.developer = $event" />
+          <ScannerView v-else-if="currentView === 'scanner'" key="scanner" @scanning="scanningViews.scanner = $event" @configure-ai="navigate('settings')" />
+          <SpaceMapView v-else-if="currentView === 'space-map'" key="space-map" @scanning="scanningViews['space-map'] = $event" @configure-ai="navigate('settings')" />
+          <DeveloperView v-else-if="currentView === 'developer'" key="developer" @scanning="scanningViews.developer = $event" @configure-ai="navigate('settings')" />
           <UninstallerView v-else-if="currentView === 'uninstaller'" key="uninstaller" @scanning="scanningViews.uninstaller = $event" />
-          <StartupView v-else-if="currentView === 'startup'" key="startup" @scanning="scanningViews.startup = $event" />
+          <StartupView v-else-if="currentView === 'startup'" key="startup" @scanning="scanningViews.startup = $event" @configure-ai="navigate('settings')" />
           <SettingsView v-else key="settings" />
         </KeepAlive>
       </Transition>

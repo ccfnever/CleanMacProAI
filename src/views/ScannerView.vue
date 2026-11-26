@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import ScanAiPanel from '../components/ScanAiPanel.vue';
+import AiFileTip from '../components/AiFileTip.vue';
+import { analysisItem } from '../lib/analysisQueue';
+
 import { onMounted, watch, computed, ref } from "vue";
 import { storeToRefs } from "pinia";
 import { invoke } from "@tauri-apps/api/core";
@@ -9,7 +13,9 @@ import { scanPhases, useScannerStore } from "../stores/scanner";
 type RiskFilter = "all" | "low" | "medium" | "high";
 
 const scannerStore = useScannerStore();
+const aiItems = computed(() => scannerStore.scanResults.flatMap(category => category.files.map(file => analysisItem(file.path, file.size, undefined, file.is_dir))));
 const {
+  lastScanDurationMs,
   activePhase,
   cleanPhase,
   cleanProgress,
@@ -45,7 +51,7 @@ const {
 
 onMounted(() => { void startScan(); });
 
-const emit = defineEmits<{ scanning: [active: boolean] }>();
+const emit = defineEmits<{ scanning: [active: boolean]; configureAi: [] }>();
 watch(isScanning, (active) => emit("scanning", active), { immediate: true });
 
 const cleanDialog = ref<HTMLDialogElement | null>(null);
@@ -138,6 +144,7 @@ async function openFolder(path: string) {
 
 <template>
   <section class="scanner-page">
+    <ScanAiPanel scope="安心清理" :items="aiItems" :scanning="isScanning" :cached="lastScanDurationMs !== null" @configure="emit('configureAi')" />
     <section v-if="isScanning" class="scan-stage" aria-live="polite">
       <div class="scan-emblem">
         <AppIcon name="scan" :size="34" />
@@ -293,7 +300,7 @@ async function openFolder(path: string) {
               <div v-for="file in visibleDetailItems(item)" :key="file.path" class="detail-item">
                 <span class="detail-file-icon"><AppIcon name="folder" :size="16" /></span>
                 <span class="detail-file-copy">
-                  <strong>{{ file.path.split('/').pop() || file.path }}</strong>
+                  <strong>{{ file.path.split('/').pop() || file.path }}</strong><AiFileTip :item="analysisItem(file.path, file.size, undefined, file.is_dir)" />
                   <small :title="file.path">{{ file.path }}</small>
                 </span>
                 <span class="detail-kind">{{ detailKind(file) }}</span>
@@ -383,6 +390,8 @@ async function openFolder(path: string) {
 </template>
 
 <style scoped>
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
+
 .clean-dialog { width: min(480px, calc(100vw - 40px)); padding: 24px; border: 1px solid var(--border); border-radius: 16px; color: var(--text); background: var(--surface); }
 .clean-dialog::backdrop { background: rgba(40,32,27,.38); }
 .clean-dialog p { font-size: 13px; line-height: 1.7; }

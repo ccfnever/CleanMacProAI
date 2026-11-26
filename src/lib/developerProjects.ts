@@ -84,10 +84,7 @@ export interface ProjectCleanResult {
 }
 export interface ProjectFilter {
   query: string;
-  ecosystem: string;
-  age: string;
   sort: string;
-  ignored: boolean;
 }
 export function projectBytes(project: DevProject) {
   return project.items
@@ -114,27 +111,12 @@ export function compareDates(
   if (b === null) return -1;
   return newestFirst ? b - a : a - b;
 }
-export function filterProjects(
-  projects: DevProject[],
-  filter: ProjectFilter,
-  ignored: string[],
-  now = Date.now(),
-) {
+export function filterProjects(projects: DevProject[], filter: ProjectFilter) {
   const keyword = filter.query.trim().toLowerCase();
   return largeProjects(projects)
-    .filter((p) => {
-      const days = ageDays(p, now);
-      return (
-        ignored.includes(p.path) === filter.ignored &&
-        (!keyword || `${p.name} ${p.path}`.toLowerCase().includes(keyword)) &&
-        (filter.ecosystem === 'all' ||
-          p.ecosystems.includes(filter.ecosystem)) &&
-        (filter.age === 'all' ||
-          (filter.age === 'unknown'
-            ? days === null
-            : days !== null && days > Number(filter.age)))
-      );
-    })
+    .filter(
+      (p) => !keyword || `${p.name} ${p.path}`.toLowerCase().includes(keyword),
+    )
     .sort((a, b) =>
       filter.sort === 'size' || filter.sort === 'size-asc'
         ? (projectBytes(b) - projectBytes(a)) *
@@ -145,6 +127,15 @@ export function filterProjects(
             filter.sort === 'modified-desc',
           ),
     );
+}
+export function batchProjects(
+  projects: DevProject[],
+  days: number,
+  now = Date.now(),
+) {
+  return projects.filter(
+    (p) => p.complete && (days === 0 || (ageDays(p, now) ?? -1) > days),
+  );
 }
 export function selectableIds(projects: DevProject[]) {
   return projects.flatMap((p) =>

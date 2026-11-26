@@ -243,9 +243,15 @@ fn ecosystems(root: &Path) -> Vec<String> {
     if has("Cargo.toml") {
         result.push("Rust".into());
     }
-    if ["pom.xml", "build.gradle", "build.gradle.kts"]
-        .iter()
-        .any(|s| has(s))
+    if [
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .iter()
+    .any(|s| has(s))
     {
         result.push("Java / Kotlin".into());
     }
@@ -264,6 +270,24 @@ fn ecosystems(root: &Path) -> Vec<String> {
         result.push("Dart / Flutter".into());
     }
     result
+}
+// Recognition is based on the owning tool and its output layout, not file extensions.
+fn local_dir(path: &Path) -> bool {
+    path_safety::existing_path(path).is_ok()
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !placeholder(&m))
+}
+fn local_file(path: &Path) -> bool {
+    path_safety::existing_path(path).is_ok() && regular(path)
+}
+fn any_output_dir(root: &Path, paths: &[&str]) -> bool {
+    paths.iter().any(|p| local_dir(&root.join(p)))
+}
+fn dart_manifest(root: &Path) -> Option<serde_yaml::Value> {
+    read_small(&root.join("pubspec.yaml")).and_then(|s| serde_yaml::from_str(&s).ok())
+}
+fn flutter_project(root: &Path) -> bool {
+    dart_manifest(root)
+        .is_some_and(|v| v["dependencies"]["flutter"]["sdk"].as_str() == Some("flutter"))
 }
 fn candidates(root: &Path) -> Vec<Candidate> {
     let eco = ecosystems(root);
@@ -306,71 +330,124 @@ fn candidates(root: &Path) -> Vec<Candidate> {
         add(
             "target",
             false,
-            regular(&root.join("target/.rustc_info.json")) && root.join("target/debug").is_dir()
-                || regular(&root.join("target/CACHEDIR.TAG")),
+            local_file(&root.join("target/.rustc_info.json"))
+                || local_file(&root.join("target/CACHEDIR.TAG"))
+                || any_output_dir(
+                    root,
+                    &["target/debug/.fingerprint", "target/release/.fingerprint"],
+                ),
             "Cargo.toml + Cargo 缓存标记/编译结构",
         );
     }
-    if regular(&root.join("pom.xml")) {
+    if local_file(&root.join("pom.xml")) {
         add(
             "target",
             false,
-            root.join("target/maven-status").is_dir()
-                || root.join("target/maven-archiver").is_dir(),
+            any_output_dir(
+                root,
+                &[
+                    "target/maven-status",
+                    "target/maven-archiver",
+                    "target/classes",
+                    "target/test-classes",
+                    "target/generated-sources",
+                    "target/generated-test-sources",
+                ],
+            ),
             "pom.xml + Maven 生成结构",
         );
     }
-    if regular(&root.join("build.gradle")) || regular(&root.join("build.gradle.kts")) {
+    if [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ]
+    .iter()
+    .any(|p| local_file(&root.join(p)))
+    {
         add(
             "build",
             false,
-            root.join("build/classes").is_dir() && root.join("build/tmp").is_dir(),
-            "Gradle 配置 + classes/tmp",
+            any_output_dir(
+                root,
+                &[
+                    "build/classes",
+                    "build/intermediates",
+                    "build/outputs",
+                    "build/generated",
+                    "build/kotlin",
+                    "build/reports",
+                    "build/libs",
+                    "build/resources",
+                    "build/test-results",
+                ],
+            ),
+            "Gradle 配置 + JVM/Android 构建产物结构",
         );
         add(
             ".gradle",
             false,
-            regular(&root.join(".gradle/buildOutputCleanup/cache.properties")),
-            "Gradle 配置 + buildOutputCleanup 缓存标记",
+            local_file(&root.join(".gradle/buildOutputCleanup/cache.properties"))
+                || local_dir(&root.join(".gradle/configuration-cache"))
+                || names(&root.join(".gradle")).iter().any(|n| {
+                    n.split('.').count() >= 2
+                        && n.split('.')
+                            .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                        && local_dir(&root.join(".gradle").join(n))
+                }),
+            "Gradle 配置 + 项目缓存/版本目录",
         );
     }
     if has(".NET") {
         add(
             "obj",
             false,
-            regular(&root.join("obj/project.assets.json")),
-            ".NET 项目 + project.assets.json",
+            local_file(&root.join("obj/project.assets.json"))
+                || has_file_suffix(&root.join("obj"), ".FileListAbsolute.txt")
+                || has_file_suffix(&root.join("obj"), ".nuget.g.props"),
+            ".NET 项目 + NuGet/MSBuild 生成标记",
         );
         add(
             "bin",
             false,
-            has_file_suffix(&root.join("bin"), ".deps.json"),
-            ".NET 项目 + deps.json 构建标记",
+            has_file_suffix(&root.join("bin"), ".deps.json")
+                || has_file_suffix(&root.join("bin"), ".runtimeconfig.json"),
+            ".NET 项目 + deps.json/runtimeconfig.json 构建标记",
         );
     }
     if has("Swift") {
         add(
             ".build",
             false,
-            regular(&root.join(".build/workspace-state.json")),
-            "Package.swift + workspace-state.json",
+            local_file(&root.join(".build/workspace-state.json"))
+                || local_file(&root.join(".build/build.db"))
+                || local_file(&root.join(".build/debug.yaml"))
+                || local_file(&root.join(".build/release.yaml")),
+            "Package.swift + SwiftPM 工作区/构建记录",
         );
     }
     if has("Dart / Flutter") {
         add(
             ".dart_tool",
             false,
-            regular(&root.join(".dart_tool/package_config.json")),
-            "pubspec.yaml + package_config.json",
+            true,
+            "pubspec.yaml + Dart 工具专用目录 .dart_tool",
         );
         add(
             "build",
             false,
-            root.join("build/flutter_assets").is_dir()
-                || root.join("build/app/intermediates").is_dir(),
-            "pubspec.yaml + Flutter 构建结构",
+            flutter_project(root)
+                || dart_manifest(root).is_some_and(|v| {
+                    ["dependencies", "dev_dependencies"]
+                        .iter()
+                        .any(|k| !v[k]["build_runner"].is_null())
+                }) && any_output_dir(root, &["build/packages", "build/generated"]),
+            "Flutter SDK 依赖，或 build_runner 依赖 + 生成结构",
         );
     }
+    // Multiple tools may share an output name; prefer a proven rule.
+    result.sort_by_key(|c| !c.proven);
     let mut seen = HashSet::new();
     result.retain(|c| seen.insert(c.relative.clone()));
     result
@@ -454,55 +531,16 @@ fn excluded(path: &Path, exclusions: &[PathBuf]) -> bool {
             || name.ends_with(".icloud")
     })
 }
-fn sensitive(path: &Path, dependency: bool) -> bool {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_lowercase();
-    matches!(name.as_ref(), ".git" | ".env" | "id_rsa" | "id_ed25519")
-        || name.starts_with(".env.")
-        || name.ends_with(".xcarchive")
-        || name.ends_with(".dSYM")
-        || matches!(
-            ext.as_str(),
-            "db" | "sqlite" | "sqlite3" | "pem" | "key" | "p12" | "pfx" | "mobileprovision"
-        )
-        || (!dependency
-            && (name.starts_with(".env.")
-                || matches!(
-                    name.as_ref(),
-                    "Cargo.lock"
-                        | "package-lock.json"
-                        | "pnpm-lock.yaml"
-                        | "yarn.lock"
-                        | "pubspec.lock"
-                )
-                || matches!(
-                    ext.as_str(),
-                    "rs" | "java"
-                        | "kt"
-                        | "swift"
-                        | "cs"
-                        | "fs"
-                        | "vb"
-                        | "dart"
-                        | "c"
-                        | "cpp"
-                        | "h"
-                        | "py"
-                        | "ts"
-                        | "tsx"
-                        | "vue"
-                )))
+// Generated sources, copied resources and package fixtures are disposable within
+// a proven tool-owned output directory. VCS metadata still marks a repository boundary.
+fn repository_metadata(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some(".git" | ".hg" | ".svn")
+    )
 }
 // Includes metadata identities and timestamps, so a changed tree needs a fresh scan.
-fn inspect_tree(
-    target: &Path,
-    dependency: bool,
-    cancel: &AtomicBool,
-) -> Result<(u64, u64), String> {
+fn inspect_tree(target: &Path, cancel: &AtomicBool) -> Result<(u64, u64), String> {
     path_safety::validate_delete(target)?;
     let mut bytes = 0;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -518,15 +556,23 @@ fn inspect_tree(
         if placeholder(&m) {
             return Err("包含云端占位文件，未读取或下载".into());
         }
-        if (target.file_name().is_some_and(|s| s == "__pycache__")
+        if repository_metadata(entry.path()) {
+            return Err(format!(
+                "目录包含版本控制元数据，已保护：{}",
+                entry.path().display()
+            ));
+        }
+        if target.file_name().is_some_and(|s| s == "__pycache__")
             && m.is_file()
             && !entry
                 .path()
                 .extension()
-                .is_some_and(|s| s == "pyc" || s == "pyo"))
-            || sensitive(entry.path(), dependency)
+                .is_some_and(|s| s == "pyc" || s == "pyo")
         {
-            return Err(format!("包含源码或受保护内容：{}", entry.path().display()));
+            return Err(format!(
+                "字节码目录包含非字节码文件，需手动检查：{}",
+                entry.path().display()
+            ));
         }
         if !m.is_file() && !m.is_dir() && !m.is_symlink() {
             return Err("包含非常规文件".into());
@@ -619,7 +665,7 @@ fn validate_candidate(
     }
     let target = path_safety::validate_child(project, &project.join(&rule.relative))?;
     tracked_guard(project, &target)?;
-    inspect_tree(&target, rule.dependency, cancel)
+    inspect_tree(&target, cancel)
 }
 fn warning(job: &Arc<Mutex<Option<Job>>>, message: String) {
     if let Some(j) = lock(job).as_mut() {
@@ -1164,6 +1210,40 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+    // Opt-in diagnostic: calls the production scanner, never the cleanup API.
+    #[test]
+    #[ignore = "requires explicit CLEANMAC_SCAN_ROOT and CLEANMAC_SCAN_REPORT"]
+    fn readonly_scan_report() {
+        let root = PathBuf::from(std::env::var("CLEANMAC_SCAN_ROOT").expect("scan root"));
+        let report = PathBuf::from(std::env::var("CLEANMAC_SCAN_REPORT").expect("report path"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Arc::new(Mutex::new(Some(Job {
+            scan: ProjectScan {
+                task_id: "diagnostic".into(),
+                status: "scanning".into(),
+                ..Default::default()
+            },
+            cancel: cancel.clone(),
+            authorized: HashMap::new(),
+            cleaning: false,
+        })));
+        run_scan(
+            job.clone(),
+            vec![root.canonicalize().unwrap()],
+            vec![],
+            "diagnostic".into(),
+            cancel,
+        );
+        let state = lock(&job);
+        let scan = &state.as_ref().unwrap().scan;
+        fs::write(report, serde_json::to_vec_pretty(scan).unwrap()).unwrap();
+        assert_eq!(scan.status, "completed");
+        println!(
+            "Read-only scan: {} projects, {} skipped",
+            scan.projects.len(),
+            scan.skipped_count
+        );
+    }
     #[test]
     fn all_ecosystems_require_markers_and_preserve_project_inputs() {
         let cases = [
@@ -1229,7 +1309,7 @@ mod tests {
         }
     }
     #[test]
-    fn source_and_unproven_build_folders_are_locked_but_sized() {
+    fn unproven_build_is_locked_but_generated_sources_are_allowed() {
         let f = Fixture::new();
         f.write("Cargo.toml", "[package]");
         f.write("target/source.rs", "fn main() {}");
@@ -1239,8 +1319,9 @@ mod tests {
         assert!(p.items[0].bytes > 0);
         f.write("target/CACHEDIR.TAG", "cache");
         let (_, auth) = f.scan();
-        assert!(auth.is_empty());
-        assert!(f.0.join("target/source.rs").exists());
+        assert_eq!(auth.len(), 1);
+        clean_authorized(auth.values().next().unwrap()).unwrap();
+        assert!(!f.0.join("target").exists());
     }
     #[test]
     fn git_tracked_content_and_broken_git_are_protected() {
@@ -1275,30 +1356,299 @@ mod tests {
         assert!(clean_authorized(a.values().next().unwrap()).is_err());
     }
     #[test]
-    fn sensitive_descendants_and_new_git_tracking_block_cleanup() {
+    fn repository_boundaries_and_new_git_tracking_block_build_cleanup() {
         let f = Fixture::new();
-        f.write("package.json", "{}");
-        f.write("node_modules/a.js", "code");
-        for name in [
-            ".env.production",
-            "local.db",
-            "certificate.pem",
-            "release.dSYM/info",
-            "archive.xcarchive/info",
-        ] {
-            let path = f.0.join("node_modules").join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, "protected").unwrap();
+        f.write("Cargo.toml", "[package]");
+        f.write("target/CACHEDIR.TAG", "cache");
+        f.write("target/a.o", "code");
+        for name in [".git", ".svn", ".hg"] {
+            let path = f.0.join("target").join(name);
+            fs::create_dir_all(&path).unwrap();
             assert!(f.scan().1.is_empty(), "{name}");
-            fs::remove_file(path).unwrap();
+            fs::remove_dir(path).unwrap();
         }
-        // Empty archive directories remain protected too.
-        fs::remove_dir_all(f.0.join("node_modules/release.dSYM")).unwrap();
-        fs::remove_dir_all(f.0.join("node_modules/archive.xcarchive")).unwrap();
         let (_, auth) = f.scan();
         f.git(&["init", "-q"]);
-        f.git(&["add", "node_modules"]);
+        f.git(&["add", "target"]);
         assert!(clean_authorized(auth.values().next().unwrap()).is_err());
+    }
+    #[test]
+    fn installed_package_fixtures_are_cleanable_and_project_files_survive() {
+        let f = Fixture::new();
+        let inputs = [
+            "package.json",
+            "package-lock.json",
+            "src/main.ts",
+            ".env",
+            "local.db",
+            "certificate.pem",
+        ];
+        for name in inputs {
+            f.write(name, "project content");
+        }
+        for name in [
+            "agent-base/test/ssl-cert-snakeoil.key",
+            "public-encrypt/test/test_cert.pem",
+            "pkg/src/main.ts",
+            "pkg/test/.env",
+            "pkg/test/local.sqlite",
+            "pkg/test/id_rsa",
+            "pkg/test/archive.xcarchive/info",
+            "pkg/test/release.dSYM/info",
+        ] {
+            f.write(&format!("node_modules/{name}"), "installed package fixture");
+        }
+        let (project, auth) = f.scan();
+        assert!(project.items[0].selectable);
+        assert!(project.items[0].reason.is_none());
+        assert_eq!(auth.len(), 1);
+        clean_authorized(auth.values().next().unwrap()).unwrap();
+        assert!(!f.0.join("node_modules").exists());
+        for name in inputs {
+            assert_eq!(
+                fs::read_to_string(f.0.join(name)).unwrap(),
+                "project content"
+            );
+        }
+    }
+    #[test]
+    fn dependency_git_metadata_is_still_protected() {
+        let f = Fixture::new();
+        f.write("package.json", "{}");
+        f.write("node_modules/pkg/index.js", "dependency");
+        let (_, auth) = f.scan();
+        f.write("node_modules/pkg/.git/config", "repository");
+        assert!(f.scan().1.is_empty());
+        assert!(clean_authorized(auth.values().next().unwrap()).is_err());
+        assert!(f.0.join("node_modules/pkg/index.js").exists());
+    }
+    #[test]
+    fn tool_output_matrix_accepts_generated_sources_resources_and_symbols() {
+        let cases = [
+            (
+                "package.json",
+                r#"{"dependencies":{"next":"*"}}"#,
+                ".next/cache",
+                ".next/cache/generated.ts",
+            ),
+            (
+                "Cargo.toml",
+                "[package]",
+                "target",
+                "target/.rustc_info.json",
+            ),
+            (
+                "Cargo.toml",
+                "[package]",
+                "target",
+                "target/release/.fingerprint/pkg/invoked.timestamp",
+            ),
+            (
+                "pom.xml",
+                "<project/>",
+                "target",
+                "target/generated-sources/Generated.java",
+            ),
+            (
+                "build.gradle.kts",
+                "plugins {}",
+                "build",
+                "build/intermediates/Generated.java",
+            ),
+            (
+                "settings.gradle",
+                "rootProject.name = 'demo'",
+                ".gradle",
+                ".gradle/8.10/checksums/checksums.lock",
+            ),
+            (
+                "App.csproj",
+                "<Project/>",
+                "obj",
+                "obj/Debug/net8.0/App.csproj.FileListAbsolute.txt",
+            ),
+            (
+                "App.csproj",
+                "<Project/>",
+                "bin",
+                "bin/Release/net8.0/App.deps.json",
+            ),
+            (
+                "Package.swift",
+                "import PackageDescription",
+                ".build",
+                ".build/build.db",
+            ),
+            (
+                "pubspec.yaml",
+                "name: demo",
+                ".dart_tool",
+                ".dart_tool/flutter_build/generated_main.dart",
+            ),
+            (
+                "pubspec.yaml",
+                "name: demo\ndependencies:\n  flutter:\n    sdk: flutter",
+                "build",
+                "build/ios/GeneratedPluginRegistrant.m",
+            ),
+            (
+                "pubspec.yaml",
+                "name: demo\ndependencies:\n  flutter:\n    sdk: flutter",
+                "build",
+                "build/web/main.dart.js",
+            ),
+            (
+                "pubspec.yaml",
+                "name: demo\ndev_dependencies:\n  build_runner: ^2.0.0",
+                "build",
+                "build/packages/demo/generated.dart",
+            ),
+            ("build.gradle", "plugins {}", "build", "build/libs/demo.jar"),
+            (
+                "App.csproj",
+                "<Project/>",
+                "bin",
+                "bin/Release/net8.0/App.runtimeconfig.json",
+            ),
+        ];
+        for (manifest, content, output, marker) in cases {
+            let f = Fixture::new();
+            f.write(manifest, content);
+            f.write(marker, "generated");
+            let inputs = [
+                "src/main.rs",
+                "lib/main.dart",
+                "src/main/java/App.java",
+                "Sources/App.swift",
+                "Cargo.lock",
+                "pubspec.lock",
+                "Package.resolved",
+                "package-lock.json",
+                ".env",
+                "cert.pem",
+                "data/local.db",
+                "releases/App.xcarchive/info",
+                "releases/App.dSYM/info",
+            ];
+            for name in inputs {
+                f.write(name, "user content");
+            }
+            for name in [
+                "generated.dart",
+                "generated.java",
+                "generated.kt",
+                "generated.rs",
+                "generated.swift",
+                "generated.cs",
+                "generated.cpp",
+                "generated.h",
+                "generated.py",
+                "generated.ts",
+                "copied/.env",
+                "copied/test.pem",
+                "copied/test.key",
+                "copied/seed.db",
+                "App.dSYM/info",
+                "App.xcarchive/info",
+                "copied/Cargo.lock",
+            ] {
+                f.write(&format!("{output}/{name}"), "reproducible output");
+            }
+            let (project, auth) = f.scan();
+            assert_eq!(
+                auth.len(),
+                1,
+                "{manifest} / {marker}: {:?}",
+                project.items.iter().map(|i| &i.reason).collect::<Vec<_>>()
+            );
+            clean_authorized(auth.values().next().unwrap()).unwrap();
+            assert!(!f.0.join(output).exists());
+            assert_eq!(fs::read_to_string(f.0.join(manifest)).unwrap(), content);
+            for name in inputs {
+                assert_eq!(fs::read_to_string(f.0.join(name)).unwrap(), "user content");
+            }
+        }
+    }
+    #[test]
+    fn flutter_both_targets_cleanup_and_manifest_change_is_rechecked() {
+        let f = Fixture::new();
+        let manifest = "name: demo\ndependencies:\n  flutter:\n    sdk: flutter";
+        f.write("pubspec.yaml", manifest);
+        f.write(".dart_tool/package_config.json", "{}");
+        f.write("build/macos/Build/Generated.swift", "generated");
+        let (_, auth) = f.scan();
+        assert_eq!(auth.len(), 2);
+        let build = auth
+            .values()
+            .find(|a| a.rule.relative == Path::new("build"))
+            .unwrap();
+        f.write("pubspec.yaml", "name: ordinary_dart");
+        assert!(clean_authorized(build).is_err());
+        f.write("pubspec.yaml", manifest);
+        let (_, auth) = f.scan();
+        let cache = auth
+            .values()
+            .find(|a| a.rule.relative == Path::new(".dart_tool"))
+            .unwrap();
+        clean_authorized(cache).unwrap();
+        let build = auth
+            .values()
+            .find(|a| a.rule.relative == Path::new("build"))
+            .unwrap();
+        clean_authorized(build).unwrap();
+    }
+    #[test]
+    fn ordinary_build_names_and_fake_flutter_declarations_are_not_authorized() {
+        for manifest in [
+            "name: dart_only",
+            "name: demo\n# flutter: sdk: flutter",
+            "dependencies:\n  flutter: some_path",
+        ] {
+            let f = Fixture::new();
+            f.write("pubspec.yaml", manifest);
+            f.write("build/main.dart", "source");
+            assert!(f.scan().1.is_empty());
+        }
+        let f = Fixture::new();
+        f.write("build/main.dart", "source");
+        f.write("target/main.rs", "source");
+        f.write(".dart_tool/main.dart", "source");
+        assert!(f.scan().0.items.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn linked_generation_markers_cannot_authorize_unproven_builds() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let external = Fixture::new();
+        f.write("build.gradle", "plugins {}");
+        f.write("build/keep.txt", "user content");
+        external.write("generated/Generated.java", "external");
+        symlink(external.0.join("generated"), f.0.join("build/generated")).unwrap();
+        assert!(f.scan().1.is_empty());
+        f.write(".gradle/keep.txt", "user content");
+        external.write("buildOutputCleanup/cache.properties", "generated");
+        symlink(
+            external.0.join("buildOutputCleanup"),
+            f.0.join(".gradle/buildOutputCleanup"),
+        )
+        .unwrap();
+        assert!(f.scan().1.is_empty());
+    }
+    #[test]
+    fn shared_output_name_uses_the_proven_ecosystem_rule() {
+        let f = Fixture::new();
+        f.write("Cargo.toml", "[package]");
+        f.write("pom.xml", "<project/>");
+        f.write("target/maven-status/compiled", "generated");
+        assert_eq!(f.scan().1.len(), 1);
+        f.write("build.gradle", "plugins {}");
+        f.write(
+            "pubspec.yaml",
+            "dependencies:\n  flutter:\n    sdk: flutter",
+        );
+        f.write("build/web/main.dart.js", "generated");
+        assert_eq!(f.scan().1.len(), 2);
     }
     #[test]
     fn nested_projects_are_distinct_and_dependencies_are_not_projects() {

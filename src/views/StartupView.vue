@@ -1,15 +1,20 @@
 <script setup lang="ts">
+import ScanAiPanel from '../components/ScanAiPanel.vue';
+import AiFileTip from '../components/AiFileTip.vue';
+import { analysisItem } from '../lib/analysisQueue';
+
 import { watch, computed, onMounted, onUnmounted, ref } from 'vue';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { Channel, invoke, isTauri } from '@tauri-apps/api/core';
 import AppIcon from '../components/AppIcon.vue';
 import { matchesStartup, startupKindLabels, startupPreview, type StartupFilter, type StartupItem, type StartupScan } from '../lib/startupItems';
 
 const preview = !isTauri();
 const items = ref<StartupItem[]>([]);
+const aiItems = computed(() => items.value.map(item => analysisItem(item.path, 0, `${item.name} · ${item.label} · ${startupKindLabels[item.kind]}`)));
 const warnings = ref<string[]>([]);
 const loading = ref(true);
 
-const emit = defineEmits<{ scanning: [active: boolean] }>();
+const emit = defineEmits<{ scanning: [active: boolean]; configureAi: [] }>();
 watch(loading, (active) => emit("scanning", active), { immediate: true });
 
 const pending = ref<string | null>(null);
@@ -21,6 +26,7 @@ const kind = ref('all');
 const expanded = ref(new Set<string>());
 const scannedAt = ref('');
 let disposed = false;
+let scanInFlight = false;
 onUnmounted(() => { disposed = true; });
 const filters = computed(() => [
   { id: 'all' as const, label: '全部', count: items.value.length },
@@ -34,13 +40,16 @@ const manageableCount = computed(() => items.value.filter(i => i.manageable).len
 const unknownCount = computed(() => items.value.filter(i => i.enabled === null).length);
 
 async function scan() {
-  if (pending.value) return;
+  if (pending.value || scanInFlight) return;
+  scanInFlight = true;
   loading.value = true;
   error.value = '';
   notice.value = '';
   try {
     // A native error is always shown; sample data is only used in the browser preview.
-    const result = preview ? startupPreview() : await invoke<StartupScan>('list_startup_items');
+    const onProgress = preview ? undefined : new Channel<StartupScan>();
+    if (onProgress) onProgress.onmessage = snapshot => { if (!disposed && loading.value) items.value = snapshot.items; };
+    const result = preview ? startupPreview() : await invoke<StartupScan>('list_startup_items', { onProgress });
     if (disposed) return;
     items.value = result.items;
     warnings.value = result.warnings;
@@ -48,7 +57,7 @@ async function scan() {
     scannedAt.value = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
   } catch (e) {
     if (!disposed) error.value = `扫描未完成：${String(e)}。请重新扫描。`;
-  } finally { if (!disposed) loading.value = false; }
+  } finally { scanInFlight = false; if (!disposed) loading.value = false; }
 }
 function expand(id: string) {
   const next = new Set(expanded.value);
@@ -93,6 +102,7 @@ onMounted(scan);
     class="startup-page"
     aria-label="启动项管理"
   >
+    <ScanAiPanel scope="启动项管理" :items="aiItems" :scanning="loading" :cached="!!scannedAt" @configure="emit('configureAi')" />
     <header class="startup-intro">
       <div>
         <p class="section-kicker">
@@ -269,7 +279,7 @@ onMounted(scan);
                 :name="item.kind === 'system_daemon' ? 'settings' : 'apps'"
                 :size="19"
               /></span>
-              <span class="identity-copy"><strong>{{ item.name }}</strong><small>{{ item.label }}</small></span>
+              <span class="identity-copy"><strong>{{ item.name }}</strong><AiFileTip :item="analysisItem(item.path, 0, `${item.name} · ${item.label} · ${startupKindLabels[item.kind]}`)" /><small>{{ item.label }}</small></span>
             </button>
             <span
               class="kind-label"
@@ -353,6 +363,8 @@ onMounted(scan);
 </template>
 
 <style scoped>
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
+
 .startup-page { max-width: 1240px; margin: 26px auto 0; }
 .startup-intro { display: flex; justify-content: space-between; align-items: center; gap: 20px; margin-bottom: 22px; }
 .section-kicker { margin: 0 0 8px; color: var(--accent); font-size: 10px; font-weight: 700; letter-spacing: .08em; }

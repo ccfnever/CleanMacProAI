@@ -23,7 +23,7 @@ pub struct StartupItem {
     management_note: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct StartupScan {
     items: Vec<StartupItem>,
     warnings: Vec<String>,
@@ -148,6 +148,9 @@ fn read_item(
 }
 
 fn scan() -> Result<StartupScan, String> {
+    scan_with_progress(|_| {})
+}
+fn scan_with_progress(progress: impl Fn(&[StartupItem])) -> Result<StartupScan, String> {
     if !cfg!(target_os = "macos") {
         return Err("启动项管理目前仅支持 macOS".into());
     }
@@ -195,11 +198,17 @@ fn scan() -> Result<StartupScan, String> {
                 continue;
             }
             match read_item(&path, kind, states) {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    items.push(item);
+                    if items.len() % 5 == 0 {
+                        progress(&items);
+                    }
+                }
                 Err(e) => warnings.push(format!("未能解析 {}：{e}", path.display())),
             }
         }
     }
+    progress(&items);
     // A launchd label is the actual operation target. Duplicate configurations must not
     // expose independent switches that would misrepresent one shared state.
     let mut counts = HashMap::new();
@@ -241,10 +250,26 @@ fn scan() -> Result<StartupScan, String> {
 }
 
 #[tauri::command]
-pub async fn list_startup_items() -> Result<StartupScan, String> {
-    tokio::task::spawn_blocking(scan)
-        .await
-        .map_err(|e| e.to_string())?
+pub async fn list_startup_items(
+    on_progress: tauri::ipc::Channel<StartupScan>,
+) -> Result<StartupScan, String> {
+    tokio::task::spawn_blocking(move || {
+        scan_with_progress(|items| {
+            {
+                // In-progress snapshots may still contain duplicate launchd labels.
+                let mut items = items.to_vec();
+                for item in &mut items {
+                    item.manageable = false;
+                }
+                let _ = on_progress.send(StartupScan {
+                    items,
+                    warnings: Vec::new(),
+                });
+            }
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn validate_config_path(path: &Path, directory: &Path) -> Result<(), String> {
@@ -392,7 +417,15 @@ mod tests {
     #[test]
     #[cfg(target_os = "macos")]
     fn native_scan_is_read_only_and_validates_item_scopes() {
-        let result = scan().unwrap();
+        let snapshots = std::cell::RefCell::new(Vec::new());
+        let result =
+            scan_with_progress(|items| snapshots.borrow_mut().push(items.to_vec())).unwrap();
+        let snapshots = snapshots.borrow();
+        assert!(!snapshots.is_empty());
+        assert!(snapshots
+            .windows(2)
+            .all(|pair| pair[0].len() <= pair[1].len()));
+        assert_eq!(snapshots.last().unwrap().len(), result.items.len());
         assert!(result
             .items
             .iter()

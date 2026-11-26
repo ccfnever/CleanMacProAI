@@ -1,0 +1,15 @@
+[[permission]]
+identifier = "allow-ai-extension"
+description = "Allow the main application window to configure optional AI services and analyze explicitly selected file metadata."
+commands.allow = [
+  "get_ai_config",
+  "disable_ai",
+  "test_and_save_ai",
+  "install_managed_ai",
+  "get_ai_install_progress",
+  "cancel_ai_install",
+  "cancel_ai_analysis",
+  "analyze_ai_files",
+  "get_ai_conversations",
+  "clear_ai_conversations",
+]

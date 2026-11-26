@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
-use tauri::State;
+use tauri::{Manager, State};
 use walkdir::WalkDir;
 
 const MAX_FILES_PER_CATEGORY: u64 = 80_000;
@@ -21,7 +21,15 @@ pub struct ScanState {
 }
 
 #[tauri::command]
-pub async fn scan_system(state: State<'_, Mutex<ScanState>>) -> Result<ScanResult, String> {
+pub async fn scan_system(app: tauri::AppHandle) -> Result<ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Mutex<ScanState>>();
+        scan_system_sync(&state)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+fn scan_system_sync(state: &Mutex<ScanState>) -> Result<ScanResult, String> {
     let started_at = Instant::now();
     let rules = load_rules(RULES_YAML)?;
     if rules.version != 1 {
@@ -37,6 +45,9 @@ pub async fn scan_system(state: State<'_, Mutex<ScanState>>) -> Result<ScanResul
 
     {
         let mut scan_state = state.lock().map_err(|e| e.to_string())?;
+        if scan_state.progress.is_scanning {
+            return Err("正在扫描，请等待当前扫描完成".into());
+        }
         scan_state.progress = ScanProgress {
             is_scanning: true,
             current_category: None,
@@ -44,6 +55,7 @@ pub async fn scan_system(state: State<'_, Mutex<ScanState>>) -> Result<ScanResul
             total_categories: rules.categories.len() as u32,
             scanned_files: 0,
             found_bytes: 0,
+            categories: Vec::new(),
         };
     }
 
@@ -110,6 +122,7 @@ pub async fn scan_system(state: State<'_, Mutex<ScanState>>) -> Result<ScanResul
         }
 
         let mut scan_state = state.lock().map_err(|e| e.to_string())?;
+        scan_state.progress.categories = categories.clone();
         scan_state.progress.completed_categories += 1;
         scan_state.progress.scanned_files += file_count;
         scan_state.progress.found_bytes += category_size;

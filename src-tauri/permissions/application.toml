@@ -1,0 +1,28 @@
+[[permission]]
+identifier = "allow-application-commands"
+description = "Preserve the existing main-window application commands alongside the optional AI capability."
+commands.allow = [
+  "start_project_scan",
+  "get_project_scan",
+  "cancel_project_scan",
+  "clean_project_items",
+  "scan_system",
+  "get_scan_progress",
+  "cancel_scan",
+  "clean_items",
+  "clean_categories",
+  "list_installed_apps",
+  "inspect_installed_app",
+  "uninstall_app",
+  "list_startup_items",
+  "set_startup_item_enabled",
+  "open_startup_settings",
+  "get_disk_info",
+  "open_in_finder",
+  "request_permissions",
+  "analyze_space_map",
+  "get_space_map_progress",
+  "cancel_space_map",
+  "trash_space_map_entry",
+  "choose_space_map_directory",
+]

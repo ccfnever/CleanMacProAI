@@ -1,4 +1,5 @@
 <script setup lang="ts">
+
 import { watch, computed, onMounted, onUnmounted, ref } from "vue";
 import {
   formatBytes,
@@ -8,6 +9,7 @@ import {
   type InstalledApp,
 } from "../lib/demoData";
 import { useDiskStore } from "../stores/disk";
+import { uninstallFeedback, type UninstallIssue } from "../lib/uninstallFeedback";
 import AppIcon from "../components/AppIcon.vue";
 import { compareApps, formatLastOpened, uniqueAppsTotalSize, type AppSort } from "../lib/appOccupancy";
 
@@ -51,12 +53,15 @@ const selectedAppPaths = ref<Set<string>>(new Set());
 const failedIconPaths = ref<Set<string>>(new Set());
 const expandedAppPaths = ref<Set<string>>(new Set());
 const isAutoScanning = ref(false);
+const inspectedPaths = ref<Set<string>>(new Set());
 
-const emit = defineEmits<{ scanning: [active: boolean] }>();
+const emit = defineEmits<{ scanning: [active: boolean];  }>();
 watch(() => isLoading.value || isAutoScanning.value, (active) => emit("scanning", active), { immediate: true });
 
 const autoScanCompletedCount = ref(0);
 const notice = ref<string | null>(null);
+const uninstallIssues = ref<UninstallIssue[]>([]);
+const uninstallingAppName = ref("");
 const uninstallReport = ref<CleanReport | null>(null);
 const dataSource = ref<"native" | "unavailable">("unavailable");
 let isUnmounted = false;
@@ -78,7 +83,7 @@ const filteredApps = computed(() => {
 });
 
 const selectedApps = computed(() =>
-  apps.value.filter((app) => selectedAppPaths.value.has(app.app_path)),
+  apps.value.filter((app) => !app.is_system_app && selectedAppPaths.value.has(app.app_path)),
 );
 
 const selectedTotal = computed(() => uniqueAppsTotalSize(selectedApps.value));
@@ -111,9 +116,9 @@ const facetSections = computed(() => {
       title: "",
       items: [
         { id: "status:all", label: "所有应用程序", kind: "status" as const, count: apps.value.length },
-        { id: "status:unused", label: "未使用", kind: "status" as const, count: unusedApps.value.length },
-        { id: "status:leftovers", label: "残留项", kind: "status" as const, count: leftoverApps.value.length },
-        { id: "status:suspicious", label: "可疑项", kind: "status" as const, count: suspiciousApps.value.length },
+        { id: "status:unused", label: "未使用（90 天）", kind: "status" as const, count: unusedApps.value.length },
+        { id: "status:leftovers", label: "含关联数据", kind: "status" as const, count: leftoverApps.value.length },
+        { id: "status:unknown", label: "暂无打开记录", kind: "status" as const, count: unknownUsageApps.value.length },
         { id: "status:selected", label: "已选中", kind: "status" as const, count: selectedAppPaths.value.size },
       ],
     },
@@ -125,7 +130,7 @@ const facetSections = computed(() => {
       ],
     },
     {
-      title: "App Store",
+      title: "平台",
       items: [
         { id: "platform:mac", label: "Mac 应用", kind: "platform" as const, count: macCount },
         { id: "platform:ipad", label: "iPhone 和 iPad 应用", kind: "platform" as const, count: ipadCount },
@@ -136,12 +141,13 @@ const facetSections = computed(() => {
 });
 
 const unusedApps = computed(() =>
-  apps.value.filter((app) => app.related_count < 1000 && appTotalSize(app) > 250 * 1024 ** 2),
+  apps.value.filter((app) => app.last_opened_at != null && Number.isFinite(app.last_opened_at)
+    && app.last_opened_at > 0 && app.last_opened_at < Date.now() / 1000 - 90 * 86400),
 );
 const leftoverApps = computed(() => apps.value.filter((app) => app.related_size > 0));
-const suspiciousApps = computed(() =>
-  apps.value.filter((app) => app.bundle_id.includes("helper") || app.bundle_id.includes("virtual")),
-);
+const unknownUsageApps = computed(() => apps.value.filter(app =>
+  inspectedPaths.value.has(app.app_path) && (app.last_opened_at == null || !Number.isFinite(app.last_opened_at) || app.last_opened_at <= 0)));
+
 
 const isInspecting = computed(() => (appPath: string) => inspectingAppPath.value === appPath);
 
@@ -180,20 +186,20 @@ function iconTone(app: InstalledApp): string {
 
 function appVendor(app: InstalledApp): string {
   const id = app.bundle_id.toLowerCase();
-  if (id.includes("apple")) return "Apple";
-  if (id.includes("microsoft")) return "Microsoft";
-  if (id.includes("google")) return "Google";
-  if (id.includes("adobe")) return "Adobe";
-  if (id.includes("macpaw")) return "MacPaw";
+  if (id.startsWith("com.apple.")) return "Apple";
+  if (id.startsWith("com.microsoft.")) return "Microsoft";
+  if (id.startsWith("com.google.")) return "Google";
+  if (id.startsWith("com.adobe.")) return "Adobe";
+  if (id.startsWith("com.macpaw.")) return "MacPaw";
   return "其他";
 }
 
 function appSource(app: InstalledApp): "app_store" | "other" {
-  return app.bundle_id.startsWith("com.apple.") ? "app_store" : "other";
+  return app.is_app_store === true ? "app_store" : "other";
 }
 
 function appPlatform(app: InstalledApp): "mac" | "ipad" {
-  return app.name.toLowerCase().includes("ipad") ? "ipad" : "mac";
+  return app.is_ios_app === true ? "ipad" : "mac";
 }
 
 function matchesFacet(app: InstalledApp, facet: string): boolean {
@@ -202,15 +208,13 @@ function matchesFacet(app: InstalledApp, facet: string): boolean {
     if (value === "all") return true;
     if (value === "unused") return unusedApps.value.some((item) => item.app_path === app.app_path);
     if (value === "leftovers") return app.related_size > 0;
-    if (value === "suspicious") {
-      return suspiciousApps.value.some((item) => item.app_path === app.app_path);
-    }
+    if (value === "unknown") return unknownUsageApps.value.some(item => item.app_path === app.app_path);
     if (value === "selected") return selectedAppPaths.value.has(app.app_path);
   }
   if (kind === "source") return appSource(app) === value;
   if (kind === "platform") return appPlatform(app) === value;
   if (kind === "vendor") return appVendor(app) === value;
-  return true;
+  return false;
 }
 
 function classifyFile(file: FileInfo): FileGroupId {
@@ -272,7 +276,7 @@ onMounted(async () => {
   document.addEventListener("keydown", handleDialogKeydown);
   const result = await invokeOrDemo<InstalledApp[]>("list_installed_apps", [], undefined, 15000);
   if (result.source === "error") {
-    notice.value = `无法读取应用列表：${result.error}`;
+    notice.value = "暂时无法读取应用列表，请重新打开应用管理后再试。";
     isLoading.value = false;
     return;
   }
@@ -333,7 +337,8 @@ async function inspectApp(appPath: string) {
 async function inspectAppOnce(appPath: string) {
 
   const current = apps.value.find((app) => app.app_path === appPath);
-  if (!current || current.related_files.length > 0 || current.app_size > 0) return current ?? null;
+  if (!current) return null;
+  if (inspectedPaths.value.has(appPath)) return current;
 
   inspectingAppPath.value = appPath;
   const result = await invokeOrDemo<InstalledApp>(
@@ -346,10 +351,11 @@ async function inspectAppOnce(appPath: string) {
   );
 
   if (result.source === "error") {
-    notice.value = `无法读取 ${current.name} 的详情：${result.error}`;
+    if (!isUninstalling.value) notice.value = `暂时无法读取 ${current.name} 的详情，已保留应用列表。可稍后展开重试。`;
     if (inspectingAppPath.value === appPath) inspectingAppPath.value = null;
     return null;
   }
+  inspectedPaths.value = new Set([...inspectedPaths.value, appPath]);
   apps.value = apps.value.map((app) => (app.app_path === appPath ? result.data : app));
   if (result.source === "demo") {
     notice.value = "当前环境无法读取该应用详情，已保留快速列表数据。";
@@ -376,7 +382,7 @@ function toggleExpanded(app: InstalledApp) {
 }
 
 function toggleSelected(appPath: string) {
-  if (isUninstalling.value) return;
+  if (isUninstalling.value || apps.value.find(app => app.app_path === appPath)?.is_system_app) return;
   isConfirmingUninstall.value = false;
   const next = new Set(selectedAppPaths.value);
   if (next.has(appPath)) {
@@ -388,18 +394,23 @@ function toggleSelected(appPath: string) {
   uninstallReport.value = null;
 }
 
-async function openAppDirectory(app: InstalledApp) {
+async function openAppDirectory(app: Pick<InstalledApp, "name" | "app_path">) {
   const result = await invokeOrDemo<void>("open_in_finder", undefined, { path: app.app_path });
   if (result.source === "error") {
-    notice.value = `无法打开 ${app.name} 的应用目录：${result.error}`;
+    notice.value = `暂时无法在 Finder 中显示 ${app.name}，请确认应用仍在原位置。`;
   }
 }
 
+const selectableVisible = computed(() => filteredApps.value.filter(app => !app.is_system_app));
+const allVisibleSelected = computed(() => selectableVisible.value.length > 0 && selectableVisible.value.every(app => selectedAppPaths.value.has(app.app_path)));
+const someVisibleSelected = computed(() => selectableVisible.value.some(app => selectedAppPaths.value.has(app.app_path)));
 function selectAllVisible() {
   if (isUninstalling.value) return;
   isConfirmingUninstall.value = false;
   const next = new Set(selectedAppPaths.value);
-  for (const app of filteredApps.value) next.add(app.app_path);
+  for (const app of selectableVisible.value) {
+    if (allVisibleSelected.value) next.delete(app.app_path); else next.add(app.app_path);
+  }
   selectedAppPaths.value = next;
 }
 
@@ -414,11 +425,25 @@ async function uninstallSelected() {
   let attemptedNativeUninstall = false;
   const removedIds = new Set<string>();
   const failedIds = new Set<string>();
-  const failedDetails: string[] = [];
+  const issues: UninstallIssue[] = [];
+  uninstallIssues.value = [];
+  notice.value = null;
+  let authorizationCancelled = false;
+  const addIssue = (app: InstalledApp, reason: string, path = app.app_path) => {
+    const feedback = uninstallFeedback(reason);
+    issues.push({ name: app.name, path, ...feedback });
+    if (feedback.cancelled) authorizationCancelled = true;
+  };
   const aggregate: CleanReport = { cleaned_count: 0, freed_bytes: 0, processed_bytes: 0, deletion_mode: mode, skipped_count: 0, errors: [] };
 
   try {
     for (const app of targets) {
+      if (authorizationCancelled) {
+        failedIds.add(app.app_path);
+        issues.push({ name: app.name, path: app.app_path, message: "本次卸载已停止，此应用尚未处理。" });
+        continue;
+      }
+      uninstallingAppName.value = app.name;
       attemptedNativeUninstall = true;
       const result = await invokeOrDemo<CleanReport>("uninstall_app", {
         cleaned_count: 0,
@@ -433,30 +458,34 @@ async function uninstallSelected() {
       });
       if (result.source === "error") {
         failedIds.add(app.app_path);
-        failedDetails.push(`${app.name}（${result.error}）`);
+        addIssue(app, result.error);
         continue;
       }
       if (result.source !== "native") {
         failedIds.add(app.app_path);
-        failedDetails.push(`${app.name}（演示模式未执行）`);
+        addIssue(app, "未执行");
         continue;
+      }
+      aggregate.cleaned_count += result.data.cleaned_count;
+      aggregate.freed_bytes += result.data.freed_bytes;
+      aggregate.processed_bytes = (aggregate.processed_bytes ?? 0) + (result.data.processed_bytes ?? result.data.freed_bytes);
+      aggregate.skipped_count += result.data.skipped_count;
+      aggregate.errors.push(...result.data.errors);
+      for (const error of result.data.errors) {
+        if (normalizePath(error.path) !== normalizePath(app.app_path)) addIssue(app, error.reason, error.path);
       }
       const appRemovalError = result.data.errors.find(
         (error) => normalizePath(error.path) === normalizePath(app.app_path),
       );
       if (appRemovalError) {
         failedIds.add(app.app_path);
-        failedDetails.push(`${app.name}（${appRemovalError.reason}）`);
+        addIssue(app, appRemovalError.reason);
         continue;
       }
       removedIds.add(app.app_path);
-      aggregate.cleaned_count += result.data.cleaned_count;
-      aggregate.freed_bytes += result.data.freed_bytes;
-      aggregate.processed_bytes = (aggregate.processed_bytes ?? 0) + (result.data.processed_bytes ?? result.data.freed_bytes);
-      aggregate.skipped_count += result.data.skipped_count;
-      aggregate.errors.push(...result.data.errors);
     }
 
+    uninstallIssues.value = issues;
     if (removedIds.size > 0) {
       uninstallReport.value = aggregate;
       apps.value = apps.value.filter((item) => !removedIds.has(item.app_path));
@@ -471,9 +500,9 @@ async function uninstallSelected() {
     } else if (removedIds.size === targets.length) {
       notice.value = `已将 ${removedIds.size} 个应用永久删除；${aggregate.errors.length} 个关联残留未能处理。`;
     } else if (removedIds.size > 0) {
-      notice.value = `已卸载 ${removedIds.size} 个应用；${failedDetails.length} 个未完成，请检查：${failedDetails.join("、")}。`;
+      notice.value = `已卸载 ${removedIds.size} 个应用，${failedIds.size} 个应用未完成。未完成的应用仍保持勾选，可查看下方原因后重试。`;
     } else {
-      notice.value = `卸载未完成，请检查所选应用：${failedDetails.join("、")}。`;
+      notice.value = authorizationCancelled ? "已停止本次卸载。剩余应用仍保持勾选，可稍后重新尝试。" : "所选应用暂未能卸载。请查看下方说明，处理后可重新尝试。";
     }
   } finally {
     // Re-read actual disk space even if deletion partially fails or a later call errors.
@@ -481,6 +510,7 @@ async function uninstallSelected() {
       if (attemptedNativeUninstall) await diskStore.refreshDiskInfo();
     } finally {
       isUninstalling.value = false;
+      uninstallingAppName.value = "";
       permanentAcknowledged.value = false;
     }
   }
@@ -538,12 +568,26 @@ function normalizePath(path: string): string {
               <AppIcon name="search" :size="15" />
               <input v-model="query" type="search" placeholder="搜索名称、Bundle ID 或路径" />
             </label>
-            <button type="button" class="select-visible" @click="selectAllVisible">选择当前列表</button>
+            <label class="select-visible"><input type="checkbox" aria-label="全选当前筛选结果" :checked="allVisibleSelected" :indeterminate="someVisibleSelected && !allVisibleSelected" :disabled="isUninstalling || !selectableVisible.length" @change="selectAllVisible" />{{ allVisibleSelected ? '取消全选' : '全选当前列表' }}</label>
           </div>
         </div>
 
-        <p v-if="notice" class="notice">{{ notice }}</p>
+        <section v-if="notice || uninstallIssues.length" class="uninstall-feedback" aria-live="polite">
+          <p v-if="notice" class="notice">{{ notice }}</p>
+          <details v-if="uninstallIssues.length" class="uninstall-issues" open>
+            <summary>查看 {{ uninstallIssues.length }} 个未完成项目</summary>
+            <ul>
+              <li v-for="(issue, index) in uninstallIssues" :key="`${issue.path}-${index}`">
+                <div><strong>{{ issue.name }}</strong><span>{{ issue.message }}</span><small :title="issue.path">{{ issue.path }}</small></div>
+                <button type="button" @click="openAppDirectory({ name: issue.name, app_path: issue.path })">在 Finder 中查看</button>
+              </li>
+            </ul>
+            <button v-if="selectedApps.length && !isUninstalling" type="button" class="retry-uninstall" @click="requestUninstall">重新尝试未完成的应用</button>
+          </details>
+        </section>
 
+        <p v-if="activeFacet === 'status:unused' || activeFacet === 'status:unknown'" class="filter-explanation">{{ activeFacet === 'status:unused' ? '仅显示有打开记录且超过 90 天未打开的应用；暂无记录不代表未使用。' : '仅显示已检查但系统未提供打开记录的应用，不能据此判断是否使用过。' }}{{ isAutoScanning ? ' 正在补充打开记录，结果会实时更新。' : '' }}</p>
+        <div v-if="!isLoading && !filteredApps.length" class="filter-explanation">当前分类与搜索条件下没有符合的应用。</div>
         <div class="list-toolbar">
           <span class="list-count">
             {{ filteredApps.length }} 个应用程序{{ listSizeLabel }}{{ scanProgressLabel }}
@@ -570,12 +614,14 @@ function normalizePath(path: string): string {
               <button
                 type="button"
                 :class="['selection-dot', { checked: selectedAppPaths.has(app.app_path) }]"
-                :aria-label="`选择 ${app.name}`"
+                :aria-label="app.is_system_app ? `${app.name} 受系统保护，无法卸载` : `选择 ${app.name}`"
+                :disabled="app.is_system_app || isUninstalling"
+                :title="app.is_system_app ? '此应用受保护，无法卸载；仍可展开查看详情' : undefined"
                 @click="toggleSelected(app.app_path)"
               >
                 <span>✓</span>
               </button>
-              <button type="button" class="expand-hit" :title="app.app_path" @click="toggleExpanded(app)">
+              <button type="button" class="expand-hit" :title="app.app_path" :aria-expanded="expandedAppPaths.has(app.app_path)" @click="toggleExpanded(app)">
                 <span class="app-icon-wrap">
                   <img
                     v-if="appIconSrc(app)"
@@ -593,12 +639,12 @@ function normalizePath(path: string): string {
                   </span>
                 </span>
                 <span class="app-identity">
-                  <strong>{{ app.name }}</strong>
+                  <strong>{{ app.name }} <span v-if="app.is_system_app" class="protected-label">受保护</span></strong>
                   <small>{{ appVendor(app) }} · {{ app.bundle_id }}</small>
                   <small>上次打开：{{ formatLastOpened(app.last_opened_at) }}</small>
                 </span>
               </button>
-              <span class="chevron">{{ expandedAppPaths.has(app.app_path) ? "⌄" : "›" }}</span>
+              <button type="button" class="chevron" :aria-label="`${expandedAppPaths.has(app.app_path) ? '收起' : '展开'} ${app.name} 的关联文件`" :aria-expanded="expandedAppPaths.has(app.app_path)" @click="toggleExpanded(app)">{{ expandedAppPaths.has(app.app_path) ? "⌄" : "›" }}</button>
               <div class="row-size" :title="app.app_path">
                 <strong>{{ appSizeLabel(app) }}<small v-if="appTotalSize(app) > 0"> 总占用</small></strong>
                 <small v-if="appTotalSize(app) > 0">本体 {{ formatBytes(app.app_size) }} · 数据 {{ formatBytes(app.related_size) }}</small>
@@ -644,14 +690,14 @@ function normalizePath(path: string): string {
           <span>{{ selectedTotal > 0 ? `待处理大小 ${formatBytes(selectedTotal)}` : "勾选应用后可继续" }}</span>
         </div>
         <button type="button" class="uninstall-orb" :title="dataSource !== 'native' ? '请在 macOS 桌面应用中执行卸载' : undefined" :disabled="selectedAppPaths.size === 0 || isUninstalling || dataSource !== 'native'" @click="requestUninstall">
-          <AppIcon name="trash" :size="16" /> {{ isUninstalling ? "卸载中" : "准备卸载" }}
+          <AppIcon name="trash" :size="16" /> {{ isUninstalling ? `正在处理 ${uninstallingAppName}` : "准备卸载" }}
         </button>
       </template>
       <template v-else>
         <div class="confirm-symbol" aria-hidden="true">!</div>
         <div class="confirm-copy">
           <strong>确认将 {{ selectedApps.length }} 个应用及关联文件永久删除？</strong>
-          <span>数据大小 {{ formatBytes(selectedTotal) }}。文件将直接删除，无法从废纸篓恢复。共享容器数据会保留；无权限的项目会跳过，可在 Finder 中手动处理。</span>
+          <span>数据大小 {{ formatBytes(selectedTotal) }}。文件将直接删除，无法从废纸篓恢复。共享容器数据会保留；应用本体需要额外权限时，会弹出 macOS 管理员授权窗口。取消授权会停止后续卸载。</span>
           <label class="permanent-ack"><input v-model="permanentAcknowledged" type="checkbox" /> 我理解永久删除无法从废纸篓恢复</label>
         </div>
         <div class="confirm-actions">
@@ -673,6 +719,8 @@ function normalizePath(path: string): string {
 </template>
 
 <style scoped>
+*:has(> .file-ai-tip:hover), *:has(> .file-ai-tip:focus), .directory-table:has(.file-ai-tip:hover), .directory-table:has(.file-ai-tip:focus), .table-shell:has(.file-ai-tip:hover), .table-shell:has(.file-ai-tip:focus), .inline-detail:has(.file-ai-tip:hover), .inline-detail:has(.file-ai-tip:focus), .project-list:has(.file-ai-tip:hover), .project-list:has(.file-ai-tip:focus), .startup-list:has(.file-ai-tip:hover), .startup-list:has(.file-ai-tip:focus), .file-tree:has(.file-ai-tip:hover), .file-tree:has(.file-ai-tip:focus) { overflow:visible; }
+
 .permanent-ack { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
 .confirm-submit:disabled { opacity: .45; cursor: not-allowed; }
 
@@ -1286,6 +1334,24 @@ function normalizePath(path: string): string {
 </style>
 
 <style scoped>
+.uninstall-feedback { border-bottom: 1px solid var(--border); background: var(--surface-soft); }
+.uninstall-feedback .notice { margin: 0; border: 0; background: transparent; }
+.uninstall-issues { padding: 0 20px 16px; color: var(--text); }
+.uninstall-issues summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+.uninstall-issues ul { padding: 0; margin: 10px 0; list-style: none; }
+.uninstall-issues li { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 0; border-top: 1px solid var(--border); }
+.uninstall-issues li div { display: grid; gap: 4px; min-width: 0; }
+.uninstall-issues strong { font-size: 12px; }
+.uninstall-issues span { font-size: 12px; color: var(--text-soft); line-height: 1.6; }
+.uninstall-issues small { overflow: hidden; font-size: 10px; color: var(--text-faint); text-overflow: ellipsis; white-space: nowrap; }
+.uninstall-issues button { flex-shrink: 0; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; color: var(--accent); background: var(--surface); cursor: pointer; font-size: 11px; }
+.select-visible { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; white-space: nowrap; }
+.select-visible input { accent-color: var(--accent); width: 15px; height: 15px; }
+.filter-explanation { padding: 12px 20px; margin: 0; color: var(--text-soft); font-size: 11px; line-height: 1.6; }
+.protected-label { margin-left: 6px; color: var(--text-faint); font-size: 9px; font-weight: 500; }
+.selection-dot:disabled { cursor: not-allowed; opacity: .4; }
+button.chevron { display: grid; place-items: center; min-width: 32px; min-height: 36px; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: pointer; }
+button.chevron:hover, button.chevron:focus-visible { color: var(--accent); background: var(--accent-soft); outline-offset: 2px; }
 .permanent-ack { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 12px; }
 .confirm-submit:disabled { opacity: .45; cursor: not-allowed; }
 
@@ -1386,6 +1452,14 @@ function normalizePath(path: string): string {
 .confirm-cancel { border: 1px solid var(--border); color: var(--text-soft); background: var(--surface-soft); }
 .confirm-submit { border: 0; color: #fff; background: var(--danger); }
 .report-panel { position: static; width: calc(100% - 192px); margin: 10px 0 0 auto; border-color: color-mix(in srgb, var(--success) 22%, var(--border)); color: var(--text); background: color-mix(in srgb, var(--success) 8%, var(--surface)); }
+
+@media (max-width: 1400px) {
+  .apps-head { display: grid; gap: 16px; }
+  .apps-head h1 { max-width: none; }
+  .apps-head-actions { justify-content: space-between; }
+  .search-box { flex: 1; width: auto; }
+  .select-visible { white-space: nowrap; }
+}
 
 @media (max-width: 1120px) {
   .uninstaller-body { grid-template-columns: 150px minmax(0, 1fr); }

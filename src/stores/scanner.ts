@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { defineStore } from "pinia";
 import { computed, ref } from "vue";
 import { useDiskStore } from "./disk";
@@ -14,6 +15,7 @@ export const scanPhases = ["匹配清理规则", "定位可恢复缓存", "标�
 
 export const useScannerStore = defineStore("scanner", () => {
   const isScanning = ref(false);
+  let scanGeneration = 0;
   const scanProgress = ref(0);
   const activePhase = ref("等待扫描");
   const scanResults = ref<CategoryResult[]>([]);
@@ -79,6 +81,7 @@ export const useScannerStore = defineStore("scanner", () => {
 
   async function startScan() {
     if (isScanning.value || isCleaning.value) return;
+    const generation = ++scanGeneration;
     isScanning.value = true;
     scanProgress.value = 0;
     activePhase.value = scanPhases[0];
@@ -91,13 +94,21 @@ export const useScannerStore = defineStore("scanner", () => {
     notice.value = null;
     lastScanDurationMs.value = null;
 
+    let polling = false;
+    const timer = isTauri() ? window.setInterval(async () => {
+      if (polling || !isScanning.value) return;
+      polling = true;
+      try {
+        const snapshot = await invoke<{ is_scanning: boolean; current_category: string | null; completed_categories: number; total_categories: number; categories: CategoryResult[] }>('get_scan_progress');
+        if (!isScanning.value || generation !== scanGeneration || !snapshot.is_scanning) return;
+        dataSource.value = 'native';
+        scanResults.value = snapshot.categories ?? [];
+        activePhase.value = snapshot.current_category ? `正在扫描 · ${snapshot.current_category}` : '正在整理扫描结果';
+        scanProgress.value = snapshot.total_categories ? Math.round(snapshot.completed_categories / snapshot.total_categories * 100) : 0;
+      } catch { /* The main scan request owns the error state. */ }
+      finally { polling = false; }
+    }, 300) : undefined;
     try {
-      for (let index = 0; index < scanPhases.length; index += 1) {
-        activePhase.value = scanPhases[index];
-        scanProgress.value = Math.round((index / scanPhases.length) * 86);
-        await new Promise((resolve) => window.setTimeout(resolve, 260));
-      }
-
       const result = await invokeOrDemo<ScanResult>("scan_system", demoScanResult);
       if (result.source === "error") {
         activePhase.value = "扫描失败";
@@ -119,6 +130,7 @@ export const useScannerStore = defineStore("scanner", () => {
           : null;
       }
     } finally {
+      if (timer !== undefined) window.clearInterval(timer);
       isScanning.value = false;
     }
   }

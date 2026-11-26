@@ -6,6 +6,8 @@
     "core:default",
     "core:window:allow-close",
     "shell:allow-open",
-    "fs:default"
+    "fs:default",
+    "allow-ai-extension",
+    "allow-application-commands"
   ]
 }
